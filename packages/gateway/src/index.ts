@@ -2,7 +2,7 @@ import { ERROR_CODES, JSON_RPC_ERROR_CODES, jsonRpcError } from "@allincode/shar
 import { parseAdminRoute } from "./admin/auth.js";
 import { GatewayStateDO } from "./do/gateway-state-do.js";
 import { isMcpPath } from "./mcp/handler.js";
-import { jsonResponse, verifyBearerToken, withSecurityHeaders } from "./security/auth.js";
+import { jsonResponse, verifyMcpClientAuth, withSecurityHeaders } from "./security/auth.js";
 import { GATEWAY_SERVICE_NAME, GLOBAL_DO_NAME, type Env } from "./types.js";
 
 export { GatewayStateDO };
@@ -24,10 +24,7 @@ export default {
 
     // 3. Authenticated MCP Streamable HTTP endpoint (+ secret path alias when configured)
     if (isMcpPath(url.pathname, env.ADMIN_SECRET_PATH)) {
-      const authorized = await verifyBearerToken(
-        request.headers.get("Authorization"),
-        env.MCP_CLIENT_TOKEN
-      );
+      const authorized = await verifyMcpClientAuth(request, env.MCP_CLIENT_TOKEN);
       if (!authorized) {
         if (request.body && !request.bodyUsed) {
           await request.arrayBuffer().catch(() => {});

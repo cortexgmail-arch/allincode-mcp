@@ -44,21 +44,17 @@ export function jsonResponse(
 }
 
 /**
- * Constant-time `Authorization: Bearer <token>` check using SHA-256 digests
- * (normalizes length to 32 bytes) and byte-by-byte XOR accumulation.
+ * Constant-time token comparison using SHA-256 digests (normalizes length to 32 bytes)
+ * and byte-by-byte XOR accumulation.
  */
-export async function verifyBearerToken(
-  authorizationHeader: string | null,
+export async function verifyTokenSecret(
+  candidateToken: string | null | undefined,
   expectedToken: string | undefined
 ): Promise<boolean> {
-  if (!authorizationHeader || !expectedToken) {
+  if (!candidateToken || !expectedToken) {
     return false;
   }
-  const match = /^Bearer\s+(.+)$/i.exec(authorizationHeader.trim());
-  if (!match) {
-    return false;
-  }
-  const candidate = match[1]!.trim();
+  const candidate = candidateToken.trim();
   const expected = expectedToken.trim();
   if (candidate.length === 0 || expected.length === 0) {
     return false;
@@ -74,6 +70,47 @@ export async function verifyBearerToken(
     diff |= candidateDigest[i]! ^ expectedDigest[i]!;
   }
   return diff === 0;
+}
+
+/**
+ * Constant-time `Authorization: Bearer <token>` check.
+ */
+export async function verifyBearerToken(
+  authorizationHeader: string | null,
+  expectedToken: string | undefined
+): Promise<boolean> {
+  if (!authorizationHeader || !expectedToken) {
+    return false;
+  }
+  const match = /^Bearer\s+(.+)$/i.exec(authorizationHeader.trim());
+  if (!match) {
+    return false;
+  }
+  return verifyTokenSecret(match[1], expectedToken);
+}
+
+/**
+ * Authenticates an MCP client request via `Authorization: Bearer <token>` header
+ * OR `?token=<token>` query parameter (for MCP hosts such as Gemini/web clients
+ * that do not expose a custom Bearer header input field).
+ */
+export async function verifyMcpClientAuth(
+  request: Request,
+  expectedToken: string | undefined
+): Promise<boolean> {
+  const authHeader = request.headers.get("Authorization");
+  if (authHeader) {
+    return verifyBearerToken(authHeader, expectedToken);
+  }
+  try {
+    const queryToken = new URL(request.url).searchParams.get("token");
+    if (queryToken) {
+      return verifyTokenSecret(queryToken, expectedToken);
+    }
+  } catch {
+    return false;
+  }
+  return false;
 }
 
 export type EndpointValidationResult =
