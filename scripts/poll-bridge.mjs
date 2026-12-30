@@ -8,7 +8,7 @@
  *     its local MCP server actually responds 200 OK to `initialize`)
  *   - Automatic `Mcp-Session-Id` handshake caching (including stateless caching
  *     for `mcp-proxy` so `node` & `cbm` never waste extra `initialize` calls)
- *   - Deduplicated session init and bounded timeouts (< Gateway's 30s/45s timeouts)
+ *   - Deduplicated session init and bounded timeouts (< Gateway's 45s/60s timeouts)
  */
 
 import { gzipSync } from "node:zlib";
@@ -20,8 +20,8 @@ const BRIDGE_TOKEN = DEDICATED_BRIDGE_TOKEN || LEGACY_CLIENT_TOKEN;
 const LOCAL_PROXY_AUTH_TOKEN = (process.env.LOCAL_PROXY_AUTH_TOKEN || "").trim();
 const POLL_WORKERS = Number.parseInt(process.env.POLL_WORKERS || "6", 10) || 6;
 const WAIT_MS = Number.parseInt(process.env.POLL_WAIT_MS || "5000", 10) || 5000;
-const LOCAL_TIMEOUT_MS = Number.parseInt(process.env.POLL_LOCAL_TIMEOUT_MS || "12000", 10) || 12000;
-const REPLY_TIMEOUT_MS = 12_000;
+const LOCAL_TIMEOUT_MS = Number.parseInt(process.env.POLL_LOCAL_TIMEOUT_MS || "25000", 10) || 25000;
+const REPLY_TIMEOUT_MS = 15_000;
 const READINESS_INTERVAL_MS = 3_000;
 const STATELESS_SESSION = "__stateless__";
 

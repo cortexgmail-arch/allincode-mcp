@@ -21,8 +21,8 @@ export function setActivePollBroker(broker: OutboundPollBroker | null): void {
   activePollBroker = broker;
 }
 
-export const TOOLS_LIST_TIMEOUT_MS = 30_000;
-export const TOOLS_CALL_TIMEOUT_MS = 45_000;
+export const TOOLS_LIST_TIMEOUT_MS = 45_000;
+export const TOOLS_CALL_TIMEOUT_MS = 60_000;
 
 export const RETRY_BASE_DELAYS_MS = [250, 750] as const;
 export const CIRCUIT_FAILURE_THRESHOLD = 3;
