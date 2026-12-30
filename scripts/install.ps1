@@ -307,7 +307,8 @@ function Write-LocalProxyConfig {
 
 function Build-TraySupervisor {
     $trayCs = Join-Path $RepoRoot 'scripts\tray\AllInCodeTray.cs'
-    $trayExe = Join-Path $BinDir 'AllInCodeTray.exe'
+    $rootTrayExe = Join-Path $RepoRoot 'AllInCodeTray.exe'
+    $binTrayExe = Join-Path $BinDir 'AllInCodeTray.exe'
     if (-not (Test-Path -LiteralPath $trayCs)) {
         Write-Host '  [SKIP] scripts/tray/AllInCodeTray.cs not found.'
         return
@@ -318,14 +319,14 @@ function Build-TraySupervisor {
         $csc = Get-ChildItem (Join-Path $winDir 'Microsoft.NET\Framework\v4.0*\csc.exe') -ErrorAction SilentlyContinue | Select-Object -First 1
     }
     if ($DryRun) {
-        Write-Host "  [DRY RUN] Would compile $trayCs -> $trayExe and create Desktop shortcut."
+        Write-Host "  [DRY RUN] Would compile $trayCs -> $rootTrayExe (and $binTrayExe) and create Desktop shortcut."
         return
     }
     if ($null -eq $csc) {
         Write-Warning '.NET Framework csc.exe not found; skipping native tray supervisor build.'
         return
     }
-    & $csc.FullName /nologo /target:winexe /optimize+ "/out:$trayExe" `
+    & $csc.FullName /nologo /target:winexe /optimize+ "/out:$rootTrayExe" `
         /reference:System.Windows.Forms.dll `
         /reference:System.Drawing.dll `
         /reference:System.Web.Extensions.dll `
@@ -333,23 +334,23 @@ function Build-TraySupervisor {
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to compile AllInCodeTray.cs (exit $LASTEXITCODE)."
     }
-    Unblock-File -LiteralPath $trayExe -ErrorAction SilentlyContinue
-    Write-Host "  [OK] Compiled $trayExe"
+    Unblock-File -LiteralPath $rootTrayExe -ErrorAction SilentlyContinue
+    Copy-Item -LiteralPath $rootTrayExe -Destination $binTrayExe -Force -ErrorAction SilentlyContinue
+    Write-Host "  [OK] Compiled $rootTrayExe (and tools/bin/AllInCodeTray.exe)"
 
     $desktopDir = [Environment]::GetFolderPath('Desktop')
     $shortcutPaths = @(
-        (Join-Path $RepoRoot 'AllInCode MCP Tray.lnk'),
         (Join-Path $desktopDir 'AllInCode MCP Tray.lnk')
     )
     $wsh = New-Object -ComObject WScript.Shell
     foreach ($sp in $shortcutPaths) {
         try {
             $sc = $wsh.CreateShortcut($sp)
-            $sc.TargetPath = $trayExe
+            $sc.TargetPath = $rootTrayExe
             $sc.WorkingDirectory = $RepoRoot
             $sc.Description = 'AllInCode MCP Local Node System Tray Supervisor'
             $sc.Save()
-            Write-Host "  [OK] Created shortcut: $sp"
+            Write-Host "  [OK] Created Desktop shortcut: $sp"
         } catch {
             Write-Warning "Could not create shortcut '$sp': $($_.Exception.Message)"
         }
@@ -423,5 +424,6 @@ Write-LocalProxyConfig
 Write-Host "`n[6/6] Building native Windows System Tray supervisor..."
 Build-TraySupervisor
 
-Write-Host "`nDone. Next: run .\scripts\deploy-cloudflare.ps1 (or launch AllInCode MCP Tray.lnk)."
+Write-Host "`nDone. AllInCodeTray.exe is ready in the repo root (and Desktop shortcut)."
+Write-Host "Next: run .\scripts\deploy-cloudflare.ps1 to deploy your Worker and set your Admin password."
 exit 0

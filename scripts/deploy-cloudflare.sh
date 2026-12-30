@@ -106,15 +106,46 @@ gen_val() {
 
 NEW_REPORT=""
 NEW_ADMIN_PATH=""
+USER_CHOSE_ADMIN_PW=false
 for key in MASTER_KEY MCP_CLIENT_TOKEN NODE_BRIDGE_TOKEN ADMIN_SECRET_PATH ADMIN_PASSWORD; do
   if [[ "$ROTATE_SECRETS" != true ]] && has_secret "$key"; then
     echo "  [KEEP] Secret already set: $key"
     continue
   fi
-  val="$(gen_val "$key")"
+  if [[ "$key" == "ADMIN_PASSWORD" && -t 0 ]]; then
+    echo ""
+    echo "Create your Admin UI password (min 8 chars, or press Enter to auto-generate):"
+    while true; do
+      read -r -s -p "  New ADMIN_PASSWORD: " PW1
+      echo ""
+      if [[ -z "$PW1" ]]; then
+        val="$(gen_val "$key")"
+        break
+      fi
+      if [[ "${#PW1}" -lt 8 ]]; then
+        echo "  Password must be at least 8 characters. Try again (or press Enter to auto-generate)."
+        continue
+      fi
+      read -r -s -p "  Confirm ADMIN_PASSWORD: " PW2
+      echo ""
+      if [[ "$PW1" != "$PW2" ]]; then
+        echo "  Passwords did not match. Try again."
+        continue
+      fi
+      val="$PW1"
+      USER_CHOSE_ADMIN_PW=true
+      break
+    done
+  else
+    val="$(gen_val "$key")"
+  fi
   printf '%s' "$val" | npx wrangler secret put "$key" >/dev/null
   echo "  [OK]   Secret uploaded: $key"
-  NEW_REPORT="${NEW_REPORT}    $(printf '%-18s: %s' "$key" "$val")"$'\n'
+  if [[ "$key" == "ADMIN_PASSWORD" && "$USER_CHOSE_ADMIN_PW" == true ]]; then
+    NEW_REPORT="${NEW_REPORT}    $(printf '%-18s: %s' "$key" '<saved — your chosen password>')"$'\n'
+  else
+    NEW_REPORT="${NEW_REPORT}    $(printf '%-18s: %s' "$key" "$val")"$'\n'
+  fi
   if [[ "$key" == "ADMIN_SECRET_PATH" ]]; then
     NEW_ADMIN_PATH="$val"
   fi
@@ -132,7 +163,12 @@ fi
 if [[ -z "$NEW_REPORT" ]]; then
   echo "  All 5 secrets were preserved (pass --rotate-secrets to rotate)."
 else
-  echo "  NEWLY GENERATED SECRETS (save now — shown once):"
+  echo "  NEWLY CONFIGURED SECRETS (save now — shown once):"
   printf '%s' "$NEW_REPORT"
 fi
+echo ""
+echo "NEXT STEPS:"
+echo "  1. Open your Admin UI URL in a browser and sign in with your ADMIN_PASSWORD."
+echo "  2. In Admin UI, copy your MCP Endpoint URL and OAuth Client ID / Secret (or MCP_CLIENT_TOKEN) into your AI client."
+echo "  3. Start your local node (mcp-proxy + scripts/poll-bridge.mjs or cloudflared tunnel)."
 echo "================================================================"

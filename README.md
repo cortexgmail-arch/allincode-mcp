@@ -58,7 +58,7 @@ cd allincode-mcp
 ```
 
 ### 2. One-Command Local Install
-Installs npm dependencies, builds in dependency order (`shared → node-core → gateway`), downloads & SHA-256 verifies all companion binaries (`cloudflared`, `mcp-proxy`, `codebase-memory-mcp`, `ast-grep`, `rg`, `uv`), generates a random `LOCAL_PROXY_AUTH_TOKEN` for `configs/mcp-proxy.local.json`, and installs Serena LSP by default. On Windows, this step also compiles the native System Tray supervisor locally (`tools/bin/AllInCodeTray.exe` + Desktop shortcut `AllInCode MCP Tray.lnk` — not pre-bundled in Git):
+Installs npm dependencies, builds in dependency order (`shared → node-core → gateway`), downloads & SHA-256 verifies all companion binaries (`cloudflared`, `mcp-proxy`, `codebase-memory-mcp`, `ast-grep`, `rg`, `uv`), generates a random `LOCAL_PROXY_AUTH_TOKEN` for `configs/mcp-proxy.local.json`, and installs Serena LSP by default. On Windows, this step also compiles the native System Tray supervisor right into the **repository root** (`AllInCodeTray.exe`) plus a Desktop shortcut (`AllInCode MCP Tray.lnk` — gitignored, not pre-bundled in Git):
 
 **Windows (PowerShell 5.1):**
 ```powershell
@@ -72,8 +72,8 @@ Installs npm dependencies, builds in dependency order (`shared → node-core →
 # Optional: ./scripts/install.sh --skip-serena
 ```
 
-### 3. One-Command Cloudflare Deploy (Auto-Generates All Secrets)
-Supports `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` (env or masked prompt) **or** browser OAuth (`npx wrangler login`). Automatically generates random `MASTER_KEY`, `MCP_CLIENT_TOKEN`, `NODE_BRIDGE_TOKEN`, `ADMIN_SECRET_PATH`, and `ADMIN_PASSWORD` (preserving existing secrets on re-deploy unless `-RotateSecrets` / `--rotate-secrets` is passed), deploys `GatewayStateDO` SQLite (zero KV), prints your URLs once, and **automatically populates `configs/tray.local.json`** (gitignored) so you do not need to copy tokens by hand:
+### 3. One-Command Cloudflare Deploy (Set Your Admin Password & Auto-Configure)
+Supports `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` (env or masked prompt) **or** browser OAuth (`npx wrangler login`). During first-time setup, you **choose and confirm your own `ADMIN_PASSWORD`** (or press Enter to auto-generate one). All other secrets (`MASTER_KEY`, `MCP_CLIENT_TOKEN`, `NODE_BRIDGE_TOKEN`, `ADMIN_SECRET_PATH`) are generated and uploaded automatically (preserving existing secrets on re-deploy unless `-RotateSecrets` / `--rotate-secrets` is passed), `GatewayStateDO` SQLite is provisioned (zero KV), and **`configs/tray.local.json`** (gitignored) is populated automatically:
 
 **Windows (PowerShell 5.1):**
 ```powershell
@@ -84,9 +84,9 @@ Supports `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` (env or masked prompt)
 ./scripts/deploy-cloudflare.sh
 ```
 
-### 4. Start Your Local Node & Open Admin UI
-- **Windows:** Double-click the **`AllInCode MCP Tray`** shortcut on your Desktop (or run `.\tools\bin\AllInCodeTray.exe`). It launches `mcp-proxy`, Serena, and the HTTPS-443 poll bridge silently in the background. Right-click the tray icon and select **Open Admin UI** to manage connectors and connect your AI client.
-- **Linux / macOS:** Start `mcp-proxy` and `scripts/poll-bridge.mjs` (or configure a Cloudflare Tunnel / `systemd` service).
+### 4. Launch Local Node, Log In to Admin UI & Connect Your AI Client
+- **Windows:** Double-click **`AllInCodeTray.exe`** right in the repository root folder (or `AllInCode MCP Tray` on your Desktop — `deploy-cloudflare.ps1` also offers to launch it for you immediately). It starts `mcp-proxy`, Serena, and the HTTPS-443 poll bridge silently in the background. Right-click the blue tray icon → **Open Admin UI**, sign in with the **Admin Password** you set in Step 3, and copy your **MCP Endpoint URL** and **OAuth Client ID / Client Secret** (or `MCP_CLIENT_TOKEN`) into your AI client (Gemini, Claude, etc.).
+- **Linux / macOS:** Open the printed **Admin UI URL**, sign in with your chosen **Admin Password**, and start your local node (`mcp-proxy` + `scripts/poll-bridge.mjs` or Cloudflare Tunnel).
 
 See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for Cloudflare Tunnel setup, Zero Trust Service Tokens, key rotation, and Windows/Linux autostart.
 

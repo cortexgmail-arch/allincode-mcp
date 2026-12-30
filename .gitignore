@@ -1,5 +1,6 @@
 # Local downloaded binaries and cloned upstream repos (never commit)
 /tools/
+/AllInCodeTray.exe
 configs/mcp-proxy.local.json
 configs/tray.local.json
 logs/

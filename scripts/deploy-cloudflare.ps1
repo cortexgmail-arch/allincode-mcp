@@ -11,6 +11,7 @@
 param(
     [switch]$UseBrowserLogin,
     [switch]$RotateSecrets,
+    [switch]$NonInteractive,
     [switch]$DryRun
 )
 
@@ -82,6 +83,80 @@ function Put-WranglerSecretNoNewline {
         if ($stderr) { Write-Host $stderr }
         throw "Failed to upload secret '$SecretName' (exit $($proc.ExitCode))."
     }
+}
+
+function Read-AdminPasswordChoice {
+    Write-Host "`nCreate your Admin UI password (min 8 chars, or press Enter to auto-generate):"
+    while ($true) {
+        $sec1 = Read-Host '  New ADMIN_PASSWORD' -AsSecureString
+        $pw1 = ConvertFrom-SecureStringPlain -Sec $sec1
+        if ([string]::IsNullOrWhiteSpace($pw1)) {
+            return @{ Value = (New-RandomBase64Url -Bytes 24); UserDefined = $false }
+        }
+        if ($pw1.Length -lt 8) {
+            Write-Host '  Password must be at least 8 characters. Try again (or press Enter to auto-generate).'
+            continue
+        }
+        $sec2 = Read-Host '  Confirm ADMIN_PASSWORD' -AsSecureString
+        $pw2 = ConvertFrom-SecureStringPlain -Sec $sec2
+        if ($pw1 -cne $pw2) {
+            Write-Host '  Passwords did not match. Try again.'
+            continue
+        }
+        return @{ Value = $pw1; UserDefined = $true }
+    }
+}
+
+function Ensure-RootTrayExe {
+    param([string]$RootDir)
+    $rootTrayExe = Join-Path $RootDir 'AllInCodeTray.exe'
+    $binDir = Join-Path $RootDir 'tools\bin'
+    $binTrayExe = Join-Path $binDir 'AllInCodeTray.exe'
+    if (Test-Path -LiteralPath $rootTrayExe) {
+        return $rootTrayExe
+    }
+    if (Test-Path -LiteralPath $binTrayExe) {
+        Copy-Item -LiteralPath $binTrayExe -Destination $rootTrayExe -Force -ErrorAction SilentlyContinue
+        return $rootTrayExe
+    }
+    $trayCs = Join-Path $RootDir 'scripts\tray\AllInCodeTray.cs'
+    if (-not (Test-Path -LiteralPath $trayCs)) {
+        return $null
+    }
+    $winDir = if (-not [string]::IsNullOrWhiteSpace($env:WINDIR)) { $env:WINDIR } else { 'C:\Windows' }
+    $csc = Get-ChildItem (Join-Path $winDir 'Microsoft.NET\Framework64\v4.0*\csc.exe') -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $csc) {
+        $csc = Get-ChildItem (Join-Path $winDir 'Microsoft.NET\Framework\v4.0*\csc.exe') -ErrorAction SilentlyContinue | Select-Object -First 1
+    }
+    if ($null -eq $csc) {
+        return $null
+    }
+    & $csc.FullName /nologo /target:winexe /optimize+ "/out:$rootTrayExe" `
+        /reference:System.Windows.Forms.dll `
+        /reference:System.Drawing.dll `
+        /reference:System.Web.Extensions.dll `
+        $trayCs
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "Could not compile AllInCodeTray.exe (exit $LASTEXITCODE)."
+        return $null
+    }
+    Unblock-File -LiteralPath $rootTrayExe -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $binDir) {
+        Copy-Item -LiteralPath $rootTrayExe -Destination $binTrayExe -Force -ErrorAction SilentlyContinue
+    }
+    try {
+        $desktopDir = [Environment]::GetFolderPath('Desktop')
+        $wsh = New-Object -ComObject WScript.Shell
+        $sc = $wsh.CreateShortcut((Join-Path $desktopDir 'AllInCode MCP Tray.lnk'))
+        $sc.TargetPath = $rootTrayExe
+        $sc.WorkingDirectory = $RootDir
+        $sc.Description = 'AllInCode MCP Local Node System Tray Supervisor'
+        $sc.Save()
+    } catch {
+        # Optional Desktop shortcut
+    }
+    Write-Host "  [OK]   Built AllInCodeTray.exe in repo root: $rootTrayExe"
+    return $rootTrayExe
 }
 
 Write-Host '=== AllInCode One-Command Cloudflare Deployer (Windows) ==='
@@ -202,12 +277,19 @@ try {
         ADMIN_PASSWORD    = { New-RandomBase64Url -Bytes 24 }
     }
     $generated = [ordered]@{}
+    $userDefinedAdminPw = $false
     foreach ($key in $generators.Keys) {
         if (-not $RotateSecrets -and $existingSecrets.Contains($key)) {
             Write-Host "  [KEEP] Secret already set: $key"
             continue
         }
-        $val = & $generators[$key]
+        if ($key -eq 'ADMIN_PASSWORD' -and -not $NonInteractive -and [Environment]::UserInteractive) {
+            $pwChoice = Read-AdminPasswordChoice
+            $val = [string]$pwChoice.Value
+            $userDefinedAdminPw = [bool]$pwChoice.UserDefined
+        } else {
+            $val = & $generators[$key]
+        }
         Put-WranglerSecretNoNewline -WranglerJs $wranglerJs -WorkingDir $GatewayDir -SecretName $key -SecretValue $val
         $generated[$key] = $val
         Write-Host "  [OK]   Secret uploaded: $key"
@@ -255,6 +337,9 @@ try {
     [System.IO.File]::WriteAllText($trayLocalPath, ($trayCfg | ConvertTo-Json -Depth 4) + "`n", $utf8NoBom)
     Write-Host "  [OK]   Updated local tray config: configs/tray.local.json (gitignored)"
 
+    # Ensure AllInCodeTray.exe is present right in the repo root (even if user ran deploy before install)
+    $trayExePath = Ensure-RootTrayExe -RootDir $RepoRoot
+
     Write-Host "`n================================================================"
     Write-Host 'DEPLOYMENT COMPLETE:'
     Write-Host "  MCP Endpoint URL  : ${workerUrl}/mcp"
@@ -266,12 +351,34 @@ try {
     if ($generated.Count -eq 0) {
         Write-Host '  All 5 secrets were preserved (pass -RotateSecrets to rotate).'
     } else {
-        Write-Host '  NEWLY GENERATED SECRETS (save now — shown once):'
+        Write-Host '  NEWLY CONFIGURED SECRETS (save now — shown once):'
         foreach ($key in $generated.Keys) {
-            Write-Host ("    {0,-18}: {1}" -f $key, $generated[$key])
+            if ($key -eq 'ADMIN_PASSWORD' -and $userDefinedAdminPw) {
+                Write-Host ("    {0,-18}: {1}" -f $key, '<saved — your chosen password>')
+            } else {
+                Write-Host ("    {0,-18}: {1}" -f $key, $generated[$key])
+            }
         }
     }
+    Write-Host ''
+    Write-Host 'NEXT STEPS:'
+    Write-Host '  1. Double-click AllInCodeTray.exe in the repo root folder (or AllInCode MCP Tray on Desktop).'
+    Write-Host '  2. Right-click the blue tray icon -> Open Admin UI.'
+    Write-Host '  3. Sign in with your ADMIN_PASSWORD.'
+    Write-Host '  4. Inside Admin UI, copy your MCP Endpoint URL & OAuth Client ID / Secret (or MCP_CLIENT_TOKEN) into your AI client.'
     Write-Host '================================================================'
+
+    if (-not $NonInteractive -and [Environment]::UserInteractive) {
+        if ($trayExePath -and (Test-Path -LiteralPath $trayExePath)) {
+            $launchAns = Read-Host "`nLaunch AllInCodeTray.exe now? [Y/n]"
+            if ([string]::IsNullOrWhiteSpace($launchAns) -or $launchAns -match '^[Yy]') {
+                Start-Process -FilePath $trayExePath -WorkingDirectory $RepoRoot
+                Write-Host 'Launched AllInCodeTray.exe! Look for the blue "AI" icon in your Windows system tray.'
+            }
+        } else {
+            [void](Read-Host "`nPress Enter to close")
+        }
+    }
 } finally {
     Pop-Location
 }
