@@ -28,6 +28,7 @@ import {
 import { validateEndpointUrl } from "../security/auth.js";
 import {
   getOAuthStatus,
+  revealOAuthClientSecret,
   revokeAllOAuthTokens,
   rotateOAuthCredentials,
   setQueryTokenAllowed
@@ -609,7 +610,7 @@ export async function handleAdminApiRequest(
     if (request.body && !request.bodyUsed) {
       await request.arrayBuffer().catch(() => {});
     }
-    const rotated = await rotateOAuthCredentials(ctx.store);
+    const rotated = await rotateOAuthCredentials(ctx.store, ctx.env.MASTER_KEY);
     ctx.store.appendAuditLog({
       connector: "admin",
       tool: "oauth_credentials_rotated",
@@ -623,6 +624,23 @@ export async function handleAdminApiRequest(
       ok: true,
       oauth: rotated
     });
+  }
+
+  if (apiPath === "/oauth/reveal-secret" && method === "POST") {
+    if (request.body && !request.bodyUsed) {
+      await request.arrayBuffer().catch(() => {});
+    }
+    const secret = await revealOAuthClientSecret(ctx.store, ctx.env);
+    if (!secret) {
+      return adminJsonResponse(
+        {
+          error:
+            "Client secret was generated before encrypted copy support. Click Generate / Rotate OAuth once to enable Copy."
+        },
+        { status: 404 }
+      );
+    }
+    return adminJsonResponse({ ok: true, client_secret: secret });
   }
 
   if (apiPath === "/oauth/revoke-all" && method === "POST") {

@@ -1,4 +1,4 @@
-import { sha256Bytes, utf8ToBytes } from "../crypto/vault.js";
+import { decryptEnvelope, encryptEnvelope, sha256Bytes, utf8ToBytes } from "../crypto/vault.js";
 import type { GatewayStore } from "../do/store.js";
 import type { Env } from "../types.js";
 import { jsonResponse, verifyTokenSecret } from "./auth.js";
@@ -6,6 +6,7 @@ import { jsonResponse, verifyTokenSecret } from "./auth.js";
 export const OAUTH_CLIENT_ID_KEY = "oauth_client_id";
 export const OAUTH_CLIENT_SECRET_HASH_KEY = "oauth_client_secret_hash";
 export const OAUTH_CLIENT_SECRET_HINT_KEY = "oauth_client_secret_hint";
+export const OAUTH_CLIENT_SECRET_ENC_KEY = "oauth_client_secret_enc";
 export const OAUTH_TOKEN_EPOCH_KEY = "oauth_token_epoch";
 export const ALLOW_QUERY_TOKEN_KEY = "allow_query_token";
 
@@ -27,6 +28,7 @@ export interface OAuthStatusView {
   configured: boolean;
   client_id: string | null;
   client_secret_hint: string | null;
+  can_copy_secret: boolean;
   token_epoch: number;
   allow_query_token: boolean;
 }
@@ -115,16 +117,21 @@ export function getOAuthStatus(store: GatewayStore): OAuthStatusView {
   const clientId = store.getSetting(OAUTH_CLIENT_ID_KEY);
   const secretHash = store.getSetting(OAUTH_CLIENT_SECRET_HASH_KEY);
   const secretHint = store.getSetting(OAUTH_CLIENT_SECRET_HINT_KEY);
+  const secretEnc = store.getSetting(OAUTH_CLIENT_SECRET_ENC_KEY);
   return {
     configured: Boolean(clientId && secretHash),
     client_id: clientId && clientId.length > 0 ? clientId : null,
     client_secret_hint: secretHint && secretHint.length > 0 ? secretHint : null,
+    can_copy_secret: Boolean(secretEnc && secretEnc.length > 0),
     token_epoch: getOAuthTokenEpoch(store),
     allow_query_token: isQueryTokenAllowed(store)
   };
 }
 
-export async function rotateOAuthCredentials(store: GatewayStore): Promise<OAuthRotateResult> {
+export async function rotateOAuthCredentials(
+  store: GatewayStore,
+  masterKey?: string
+): Promise<OAuthRotateResult> {
   const clientId = `aic_${randomBase64Url(12)}`;
   const clientSecret = `aics_${randomBase64Url(32)}`;
   const secretHash = toHex(await sha256Bytes(clientSecret));
@@ -134,6 +141,10 @@ export async function rotateOAuthCredentials(store: GatewayStore): Promise<OAuth
   store.setSetting(OAUTH_CLIENT_ID_KEY, clientId);
   store.setSetting(OAUTH_CLIENT_SECRET_HASH_KEY, secretHash);
   store.setSetting(OAUTH_CLIENT_SECRET_HINT_KEY, secretHint);
+  if (masterKey && masterKey.trim().length > 0) {
+    const encrypted = await encryptEnvelope(clientSecret, masterKey, store.getActiveKeyVersion());
+    store.setSetting(OAUTH_CLIENT_SECRET_ENC_KEY, encrypted);
+  }
   store.setSetting(OAUTH_TOKEN_EPOCH_KEY, String(nextEpoch));
 
   return {
@@ -142,6 +153,24 @@ export async function rotateOAuthCredentials(store: GatewayStore): Promise<OAuth
     client_secret_hint: secretHint,
     token_epoch: nextEpoch
   };
+}
+
+export async function revealOAuthClientSecret(
+  store: GatewayStore,
+  env: Env
+): Promise<string | null> {
+  const encrypted = store.getSetting(OAUTH_CLIENT_SECRET_ENC_KEY);
+  if (!encrypted || encrypted.length === 0) return null;
+  try {
+    const decrypted = await decryptEnvelope(encrypted, {
+      masterKey: env.MASTER_KEY,
+      activeKeyVersion: store.getActiveKeyVersion(),
+      ...(env.PREVIOUS_MASTER_KEY ? { previousMasterKey: env.PREVIOUS_MASTER_KEY } : {})
+    });
+    return decrypted.plaintext;
+  } catch {
+    return null;
+  }
 }
 
 export function revokeAllOAuthTokens(store: GatewayStore): number {

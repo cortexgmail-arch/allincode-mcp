@@ -95,6 +95,12 @@ th{color:var(--muted);font-weight:600;background:rgba(10,16,32,.4)}
 .toast.ok{border-color:rgba(16,185,129,.6);color:#a7f3d0}
 .row-gap{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .spacer{flex:1}
+.oauth-meta{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+.copy-field{display:flex;flex-direction:column;gap:4px;min-width:0}
+.copy-label{font-size:11.5px;color:var(--muted);font-weight:600}
+.copy-row{display:flex;align-items:center;gap:6px;background:#0a1020;border:1px solid var(--border);border-radius:8px;padding:5px 6px 5px 10px;min-width:0}
+.copy-val{flex:1;min-width:0;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.copy-btn{flex-shrink:0;padding:4px 10px;font-size:11.5px;min-width:56px;text-align:center}
 @media(max-width:680px){
   .policy-row{grid-template-columns:1fr;gap:8px}
 }
@@ -118,7 +124,7 @@ th{color:var(--muted);font-weight:600;background:rgba(10,16,32,.4)}
   <section id="appView" class="hidden">
     <header>
       <div class="brand">
-        <div class="logo">PX</div>
+        <div class="logo">AC</div>
         <div>
           <div class="brand-title" id="brandName">AllInCode MCP Gateway</div>
           <div class="brand-sub" id="brandMeta">Control Plane</div>
@@ -253,36 +259,38 @@ th{color:var(--muted);font-weight:600;background:rgba(10,16,32,.4)}
 
           <div class="card">
             <h3>OAuth 2.1 (Gemini / Web MCP Clients)</h3>
-            <div class="grid" style="gap:8px;margin-bottom:12px">
-              <div class="row-gap" style="flex-wrap:wrap">
-                <span class="muted">MCP Server URL:</span>
-                <code id="sMcpUrl" style="font-size:12px;word-break:break-all">—</code>
-                <button id="copyMcpUrlBtn" class="btn-ghost btn-sm" type="button">Copy</button>
+            <div class="oauth-meta">
+              <span class="muted">Status:</span><span id="sOAuthStatus" class="badge">Not configured</span>
+              <span class="muted" style="margin-left:6px">Token Epoch:</span><span id="sOAuthEpoch" class="badge">1</span>
+            </div>
+            <div class="grid" style="gap:10px;margin-bottom:12px">
+              <div class="copy-field">
+                <span class="copy-label">MCP Server URL</span>
+                <div class="copy-row">
+                  <span id="sMcpUrl" class="copy-val">—</span>
+                  <button id="copyMcpUrlBtn" class="copy-btn" type="button">Copy</button>
+                </div>
               </div>
-              <div class="row-gap"><span class="muted">Status:</span><span id="sOAuthStatus" class="badge">Not configured</span></div>
-              <div class="row-gap" style="flex-wrap:wrap">
-                <span class="muted">Client ID:</span>
-                <code id="sOAuthClientId" style="font-size:12px">—</code>
-                <button id="copyOAuthIdBtn" class="btn-ghost btn-sm hidden" type="button">Copy</button>
+              <div class="copy-field">
+                <span class="copy-label">Client ID</span>
+                <div class="copy-row">
+                  <span id="sOAuthClientId" class="copy-val">—</span>
+                  <button id="copyOAuthIdBtn" class="copy-btn" type="button" disabled>Copy</button>
+                </div>
               </div>
-              <div class="row-gap"><span class="muted">Client Secret:</span><code id="sOAuthSecretHint" style="font-size:12px">—</code></div>
-              <div class="row-gap"><span class="muted">Token Epoch:</span><span id="sOAuthEpoch" class="badge">1</span></div>
-              <label class="switch" style="margin-top:4px">
+              <div class="copy-field">
+                <span class="copy-label">Client Secret</span>
+                <div class="copy-row">
+                  <span id="sOAuthSecretHint" class="copy-val">—</span>
+                  <button id="copyOAuthSecretBtn" class="copy-btn" type="button" disabled>Copy</button>
+                </div>
+              </div>
+              <label class="switch" style="margin-top:2px">
                 <input id="sAllowQueryToken" type="checkbox"> Allow URL <code>?token=</code> auth
               </label>
             </div>
-            <div id="oauthNewBox" class="hidden" style="background:rgba(59,130,246,.12);border:1px solid rgba(59,130,246,.4);border-radius:8px;padding:10px;margin-bottom:10px;font-size:12px;word-break:break-all">
-              <div style="font-weight:700;margin-bottom:6px">New OAuth Credentials (shown once — save now):</div>
-              <div class="row-gap" style="margin-bottom:4px;flex-wrap:wrap">
-                <span>Client ID:</span>
-                <code id="sOAuthNewId"></code>
-                <button id="copyOAuthNewIdBtn" class="btn-ghost btn-sm" type="button">Copy</button>
-              </div>
-              <div class="row-gap" style="flex-wrap:wrap">
-                <span>Client Secret:</span>
-                <code id="sOAuthNewSecret"></code>
-                <button id="copyOAuthNewSecretBtn" class="btn-ghost btn-sm" type="button">Copy</button>
-              </div>
+            <div id="oauthNewBox" class="hidden" style="background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.4);border-radius:8px;padding:8px 10px;margin-bottom:10px;font-size:12px;color:#a7f3d0">
+              New OAuth credentials generated. Use the Copy buttons above to paste into Gemini.
             </div>
             <div class="row-gap">
               <button id="rotateOAuthBtn" class="btn-primary btn-sm" type="button">Generate / Rotate OAuth</button>
@@ -689,17 +697,24 @@ th{color:var(--muted);font-weight:600;background:rgba(10,16,32,.4)}
     $("sMaxRam").value = s.max_ram_gb;
     $("sMaxDisk").value = s.max_disk_gb;
     $("sRamMargin").value = s.ram_safety_margin_pct;
-    $("sMcpUrl").textContent = window.location.origin + "/mcp";
+    const mcpUrl = window.location.origin + "/mcp";
+    $("sMcpUrl").textContent = mcpUrl;
+    $("sMcpUrl").title = mcpUrl;
     if (data.oauth) {
       const o = data.oauth;
       $("sOAuthStatus").textContent = o.configured ? "Configured" : "Not configured";
+      $("sOAuthStatus").className = o.configured ? "badge badge-ok" : "badge";
       $("sOAuthClientId").textContent = o.client_id || "—";
-      $("copyOAuthIdBtn").classList.toggle("hidden", !o.client_id);
+      $("sOAuthClientId").title = o.client_id || "";
+      $("copyOAuthIdBtn").disabled = !o.client_id;
       $("sOAuthSecretHint").textContent = o.client_secret_hint || "—";
+      $("copyOAuthSecretBtn").disabled = !o.configured;
       $("sOAuthEpoch").textContent = String(o.token_epoch || 1);
       $("sAllowQueryToken").checked = o.allow_query_token !== false;
     }
   }
+
+  let cachedOAuthSecret = null;
 
   async function copyText(val, label) {
     if (!val || val === "—") return;
@@ -724,8 +739,21 @@ th{color:var(--muted);font-weight:600;background:rgba(10,16,32,.4)}
 
   $("copyMcpUrlBtn").addEventListener("click", () => copyText($("sMcpUrl").textContent, "MCP Server URL"));
   $("copyOAuthIdBtn").addEventListener("click", () => copyText($("sOAuthClientId").textContent, "Client ID"));
-  $("copyOAuthNewIdBtn").addEventListener("click", () => copyText($("sOAuthNewId").textContent, "Client ID"));
-  $("copyOAuthNewSecretBtn").addEventListener("click", () => copyText($("sOAuthNewSecret").textContent, "Client Secret"));
+  $("copyOAuthSecretBtn").addEventListener("click", async () => {
+    if (cachedOAuthSecret) {
+      await copyText(cachedOAuthSecret, "Client Secret");
+      return;
+    }
+    try {
+      const res = await api("/oauth/reveal-secret", { method: "POST", body: {} });
+      if (res && res.client_secret) {
+        cachedOAuthSecret = res.client_secret;
+        await copyText(res.client_secret, "Client Secret");
+      }
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
 
   $("sKillSwitch").addEventListener("change", async () => {
     try {
@@ -783,10 +811,9 @@ th{color:var(--muted);font-weight:600;background:rgba(10,16,32,.4)}
     if (!window.confirm("Generate new OAuth 2.1 Client ID & Client Secret? Existing OAuth tokens will be revoked.")) return;
     try {
       const res = await api("/oauth/rotate", { method: "POST", body: {} });
-      $("sOAuthNewId").textContent = res.oauth.client_id;
-      $("sOAuthNewSecret").textContent = res.oauth.client_secret;
+      cachedOAuthSecret = res.oauth.client_secret;
       $("oauthNewBox").classList.remove("hidden");
-      toast("OAuth 2.1 credentials generated. Copy them now!", "ok");
+      toast("OAuth 2.1 credentials generated. Use the Copy buttons above!", "ok");
       await loadSettings();
     } catch (err) { toast(err.message, "err"); }
   });
