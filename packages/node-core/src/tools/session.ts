@@ -76,6 +76,10 @@ export async function getNodeStatus(ctx: NodeCoreContext) {
     platform: process.platform,
     arch: process.arch,
     node_version: process.version,
+    shell:
+      process.platform === "win32"
+        ? { name: "powershell", variant: "windows-powershell-5.1", command_separator: ";" }
+        : { name: "bash", variant: "posix-bash", command_separator: "&&" },
     workspace_root: ctx.workspaceRoot,
     runtimes: capabilities.runtimes,
     binaries: capabilities.binaries,

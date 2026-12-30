@@ -98,7 +98,13 @@ export async function searchCode(
       "--glob",
       "!dist/**",
       "--glob",
-      "!.wrangler/**"
+      "!.wrangler/**",
+      "--glob",
+      "!logs/**",
+      "--glob",
+      "!.serena/**",
+      "--glob",
+      "!*.local.json"
     ];
     if (isSearchingRoot) {
       args.push("--glob", "!/tools/**");

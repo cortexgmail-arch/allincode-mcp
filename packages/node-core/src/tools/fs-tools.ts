@@ -4,7 +4,7 @@ import path from "node:path";
 import { ERROR_CODES, GatewayError } from "@allincode/shared";
 import { resolveJailedPath, toWorkspaceRelativePosix } from "../security/workspace.js";
 
-const IGNORED_DIRS = new Set<string>([".git", "node_modules", "dist", ".wrangler"]);
+const IGNORED_DIRS = new Set<string>([".git", "node_modules", "dist", ".wrangler", "logs", ".serena"]);
 const MAX_READ_FILE_BYTES = 5 * 1024 * 1024;
 const MAX_READ_LINES_CAP = 2000;
 const MAX_IDEMPOTENCY_ENTRIES = 500;
@@ -147,6 +147,9 @@ export function listFsTree(
           ? resolvedDir.toLowerCase() === resolvedRoot.toLowerCase()
           : resolvedDir === resolvedRoot;
       if (dirent.isDirectory() && (IGNORED_DIRS.has(dirent.name) || (isWorkspaceRootChild && dirent.name === "tools"))) {
+        continue;
+      }
+      if (dirent.isFile() && dirent.name.toLowerCase().endsWith(".local.json")) {
         continue;
       }
 

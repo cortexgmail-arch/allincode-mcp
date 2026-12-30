@@ -111,17 +111,98 @@ export function resolveUvExecutable(workspaceRoot?: string): string {
   return "uv";
 }
 
-export function resolveSerenaExecutable(): string {
-  const localBin = path.join(
-    os.homedir(),
-    ".local",
-    "bin",
-    process.platform === "win32" ? "serena.exe" : "serena"
-  );
+export function resolveSerenaExecutable(workspaceRoot?: string): string {
+  const binName = process.platform === "win32" ? "serena.exe" : "serena";
+  if (workspaceRoot) {
+    const workspaceBin = path.join(workspaceRoot, "tools", "bin", binName);
+    if (fs.existsSync(workspaceBin)) {
+      return workspaceBin;
+    }
+  }
+  const localBin = path.join(os.homedir(), ".local", "bin", binName);
   if (fs.existsSync(localBin)) {
     return localBin;
   }
   return "serena";
+}
+
+const serenaProbeCache = new Map<string, BinaryProbeResult>();
+
+function readSerenaUvVersion(): string | null {
+  try {
+    const candidateSiteDirs: string[] = [];
+    if (process.platform === "win32") {
+      const appData = process.env.APPDATA ?? path.join(os.homedir(), "AppData", "Roaming");
+      candidateSiteDirs.push(path.join(appData, "uv", "tools", "serena-agent", "Lib", "site-packages"));
+    } else {
+      const xdgData = process.env.XDG_DATA_HOME ?? path.join(os.homedir(), ".local", "share");
+      const libDir = path.join(xdgData, "uv", "tools", "serena-agent", "lib");
+      if (fs.existsSync(libDir)) {
+        for (const entry of fs.readdirSync(libDir)) {
+          if (entry.startsWith("python")) {
+            candidateSiteDirs.push(path.join(libDir, entry, "site-packages"));
+          }
+        }
+      }
+    }
+    for (const siteDir of candidateSiteDirs) {
+      if (!fs.existsSync(siteDir)) continue;
+      for (const entry of fs.readdirSync(siteDir)) {
+        const m = /^serena_agent-(.+)\.dist-info$/i.exec(entry);
+        if (m?.[1]) {
+          return `Serena ${m[1]}`;
+        }
+      }
+    }
+  } catch {
+    // Fall back to subprocess probe
+  }
+  return null;
+}
+
+/**
+ * Probes Serena without stalling `node_status` on slow Python/uv cold starts:
+ * 1. If the resolved binary exists on disk and `uv` tool metadata is present, reads
+ *    the exact version from `.dist-info` in <1ms.
+ * 2. Otherwise falls back to `serena --version` (8s timeout) and caches the result.
+ * 3. If `--version` times out under heavy load but the absolute binary exists on disk,
+ *    reports `available: true` with `version: null` and caches it to avoid repeated stalls.
+ */
+async function probeSerenaExecutable(serenaExe: string): Promise<BinaryProbeResult> {
+  const cached = serenaProbeCache.get(serenaExe);
+  if (cached) {
+    return cached;
+  }
+
+  const existsOnDisk = path.isAbsolute(serenaExe) && fs.existsSync(serenaExe);
+  if (existsOnDisk) {
+    const uvVersion = readSerenaUvVersion();
+    if (uvVersion) {
+      const result: BinaryProbeResult = {
+        available: true,
+        path: serenaExe,
+        version: uvVersion
+      };
+      serenaProbeCache.set(serenaExe, result);
+      return result;
+    }
+  }
+
+  const probed = await probeExecutable(serenaExe, ["--version"], 8_000);
+  if (probed.available) {
+    serenaProbeCache.set(serenaExe, probed);
+    return probed;
+  }
+  if (existsOnDisk) {
+    const fallback: BinaryProbeResult = {
+      available: true,
+      path: serenaExe,
+      version: null
+    };
+    serenaProbeCache.set(serenaExe, fallback);
+    return fallback;
+  }
+  return probed;
 }
 
 export interface DockerBackend {
@@ -215,7 +296,7 @@ export async function detectHostCapabilities(workspaceRoot: string): Promise<Hos
   const cbmExe = resolveCbmExecutable(workspaceRoot);
   const rgExe = resolveRipgrepExecutable(workspaceRoot);
   const uvExe = resolveUvExecutable(workspaceRoot);
-  const serenaExe = resolveSerenaExecutable();
+  const serenaExe = resolveSerenaExecutable(workspaceRoot);
 
   const [docker, rg, ast_grep, codebase_memory_mcp, uv, serena] = await Promise.all([
     isDockerDaemonAvailable(),
@@ -223,7 +304,7 @@ export async function detectHostCapabilities(workspaceRoot: string): Promise<Hos
     probeExecutable(astGrepExe, ["--version"]),
     probeExecutable(cbmExe, ["--version"]),
     probeExecutable(uvExe, ["--version"]),
-    probeExecutable(serenaExe, ["--version"])
+    probeSerenaExecutable(serenaExe)
   ]);
 
   return {

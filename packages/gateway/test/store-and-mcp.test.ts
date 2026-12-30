@@ -326,8 +326,9 @@ describe("MCP Streamable HTTP gateway, scratchpad, idempotency & kill switch", (
       // 6. Advance clock past 1h TTL -> plans/phase1 expires, plans/exact-max persists
       fakeNow += 3_600_001;
       const expiredRead = await callTool(17, "scratch_read", { key: "plans/phase1" });
-      expect(expiredRead.result!.isError).toBe(true);
+      expect(expiredRead.result!.isError).toBeUndefined();
       expect(expiredRead.result!.structuredContent.found).toBe(false);
+      expect(expiredRead.result!.structuredContent.error_code).toBe("NOT_FOUND");
 
       const listAfterExpiry = await callTool(18, "scratch_list", { prefix: "plans/" });
       expect(listAfterExpiry.result!.structuredContent.count).toBe(1);
@@ -369,6 +370,13 @@ describe("MCP Streamable HTTP gateway, scratchpad, idempotency & kill switch", (
       expect(statusRes.error).toBeUndefined();
       expect(statusRes.result!.structuredContent.kill_switch).toBe(true);
       expect(statusRes.result!.structuredContent.tool_count).toBe(7);
+      const summary = statusRes.result!.structuredContent.local_tool_policies_summary as {
+        total: number;
+        enabled: number;
+        disabled: number;
+        ai_locked: number;
+      };
+      expect(summary.disabled).toBe(summary.total - summary.enabled);
       expect(JSON.stringify(statusRes.result!.structuredContent)).not.toContain(
         harness.env.MASTER_KEY
       );

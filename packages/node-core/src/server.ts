@@ -99,7 +99,7 @@ export function createNodeCoreServer(
     {
       title: "Node Status",
       description:
-        "Return local coding node hostname, OS/platform, workspace_root, detected runtimes (native/docker), tool binary availability (rg, ast-grep, codebase-memory-mcp, uv, serena), and active session state.",
+        "Return local coding node hostname, OS/platform, default shell (and command separator), workspace_root, detected runtimes (native/docker), tool binary availability (rg, ast-grep, codebase-memory-mcp, uv, serena), and active session state.",
       inputSchema: {},
       annotations: {
         readOnlyHint: true,
@@ -164,7 +164,7 @@ export function createNodeCoreServer(
     {
       title: "Directory Tree",
       description:
-        "List a clean directory tree inside WORKSPACE_ROOT (ignores .git, node_modules, tools, dist, .wrangler).",
+        "List a clean directory tree inside WORKSPACE_ROOT (ignores .git, node_modules, tools, dist, .wrangler, logs, .serena, and *.local.json).",
       inputSchema: {
         project_dir: z.string().max(512).optional(),
         max_depth: z.number().int().min(1).max(8).optional(),
@@ -249,7 +249,7 @@ export function createNodeCoreServer(
     {
       title: "Search Code",
       description:
-        "Search live workspace files inside WORKSPACE_ROOT using ripgrep ('text' mode, default) or ast-grep ('ast' mode with pattern + lang). Returns compact structured matches.",
+        "Search live workspace files inside WORKSPACE_ROOT using ripgrep ('text' mode, default) or ast-grep ('ast' mode with pattern + lang). AST patterns must match a single AST node (e.g. 'export function $NAME($$$)'). Returns compact structured matches with 1-based line numbers.",
       inputSchema: {
         mode: z.enum(["text", "ast"]).default("text"),
         query: z.string().max(1024).optional(),
@@ -280,7 +280,7 @@ export function createNodeCoreServer(
     {
       title: "Run Async Job",
       description:
-        "Run a shell command inside a jailed project_dir with request_id idempotency and bounded 4 MB log capture. Waits up to wait_seconds before returning a running job_id for streaming via job_logs. Supports queue_if_offline when called through the gateway.",
+        "Run a shell command inside a jailed project_dir with request_id idempotency and bounded 4 MB log capture. Uses Windows PowerShell 5.1 on win32 (chain commands with ';', not '&&') and bash -lc on POSIX. Waits up to wait_seconds before returning a running job_id for streaming via job_logs. Supports queue_if_offline when called through the gateway.",
       inputSchema: {
         command: z.string().min(1).max(4096),
         project_dir: z.string().max(512).optional(),

@@ -115,10 +115,11 @@ describe("node-core tools", () => {
     const status = await getNodeStatus(ctx);
     expect(status.runtimes.native).toBe(true);
     expect(typeof status.runtimes.docker).toBe("boolean");
+    expect(status.shell.command_separator).toBe(process.platform === "win32" ? ";" : "&&");
     expect(status.workspace_root.toLowerCase()).toBe(fs.realpathSync(tmpRoot).toLowerCase());
     expect(typeof status.binaries.rg.available).toBe("boolean");
     expect(status.active_session).toBeNull();
-  });
+  }, 15_000);
 
   it("handles session_init docker->native fallback and enforces ai_locked policies", async () => {
     const customPolicies = JSON.stringify([
@@ -382,6 +383,27 @@ describe("node-core tools", () => {
       const files = searchRes.matches.map((m) => m.file);
       expect(files).not.toContain("tools/root-secret.ts");
       expect(files).toContain("packages/sub/src/tools/helper.ts");
+    }
+  }, 15_000);
+
+  it("hides logs/, .serena/, and *.local.json files from fs_tree and text search", async () => {
+    fs.mkdirSync(path.join(tmpRoot, "logs"), { recursive: true });
+    fs.mkdirSync(path.join(tmpRoot, ".serena"), { recursive: true });
+    fs.mkdirSync(path.join(tmpRoot, "configs"), { recursive: true });
+    fs.writeFileSync(path.join(tmpRoot, "logs", "bridge.log"), "secretLeakMarker=1\n", "utf8");
+    fs.writeFileSync(path.join(tmpRoot, ".serena", "project.yml"), "secretLeakMarker=2\n", "utf8");
+    fs.writeFileSync(path.join(tmpRoot, "configs", "tray.local.json"), "{\"token\":\"secretLeakMarker\"}\n", "utf8");
+    fs.writeFileSync(path.join(tmpRoot, "configs", "example.json"), "{\"ok\":true}\n", "utf8");
+
+    const tree = listFsTree(tmpRoot, { max_depth: 4, max_entries: 100 });
+    const paths = tree.entries.map((e) => e.path);
+    expect(paths).toContain("configs/example.json");
+    expect(paths.some((p) => p.startsWith("logs") || p.startsWith(".serena") || p.endsWith(".local.json"))).toBe(false);
+
+    const searchRes = await searchCode(tmpRoot, { mode: "text", query: "secretLeakMarker" });
+    expect(searchRes.mode).toBe("text");
+    if (searchRes.mode === "text") {
+      expect(searchRes.matches).toEqual([]);
     }
   }, 15_000);
 });

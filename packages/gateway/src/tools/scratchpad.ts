@@ -284,7 +284,12 @@ export async function executeBuiltinTool(
       const entry = store.readScratchpad(parsed.data.key);
       if (!entry) {
         return {
-          result: toToolResult({ ok: false, found: false, key: parsed.data.key }, true),
+          result: toToolResult({
+            ok: true,
+            found: false,
+            error_code: "NOT_FOUND",
+            key: parsed.data.key
+          }),
           requestId: null,
           status: "not_found"
         };
@@ -377,6 +382,7 @@ export async function executeBuiltinTool(
           local_tool_policies_summary: {
             total: policies.length,
             enabled: enabledCount,
+            disabled: policies.length - enabledCount,
             ai_locked: lockedCount
           }
         }),
@@ -397,7 +403,12 @@ export async function executeBuiltinTool(
         const item = store.getOfflineQueueItem(qid.trim());
         if (!item) {
           return {
-            result: toToolResult({ ok: false, found: false, queue_id: qid.trim() }, true),
+            result: toToolResult({
+              ok: true,
+              found: false,
+              error_code: "NOT_FOUND",
+              queue_id: qid.trim()
+            }),
             requestId: null,
             status: "not_found"
           };
