@@ -19,11 +19,11 @@ Remote AI Client (Streamable HTTP + Bearer Auth)
    │
    ▼
 Cloudflare Worker Gateway + GatewayStateDO (SQLite, zero KV)
-   ├── Cloud Scratchpad (scratch_write / read / list / delete)
-   ├── Offline Async Queue (queue_status / queue_drain, 24h TTL)
+   ├── Cloud Scratchpad (scratch_write / read / list / delete — 256 KB UTF-8, TTL, SHA-256)
+   ├── Offline Async Queue (queue_list / queue_drain / queue_cancel, 24h TTL)
    ├── Remote Cloud MCP Connectors (GitHub, GitLab, etc. — 24/7 direct from Edge)
    ├── 3-Tab /admin UI (AES-GCM-256 vault, AI-Lock policies, Kill Switch, audit logs)
-   └── Zero Trust Tunnel (cloudflared --protocol http2 --ha-connections 4)
+   └── Outbound HTTPS-443 Poll Bridge (6 staggered pollers, gzip) or Cloudflare Tunnel (HTTP/2)
           │
           ▼
 Local / VPS Node (127.0.0.1:8788, never 0.0.0.0)
@@ -57,7 +57,7 @@ Local / VPS Node (127.0.0.1:8788, never 0.0.0.0)
    cd allincode-mcp
    ```
 2. **Run the one-click launcher:**
-   - **Windows:** Double-click **`Start-AllInCode.bat`** in the repository root folder. It runs the full setup in one window: installs tools, builds `AllInCodeTray.exe` right in the repo root, deploys your Cloudflare Worker (browser OAuth), lets you set your own **Admin Password**, auto-fills `configs/tray.local.json`, and offers to launch **`AllInCodeTray.exe`** immediately. Re-running `Start-AllInCode.bat` after a `git pull` automatically detects the new commit, stops any running Tray, rebuilds, redeploys (preserving your secrets), and relaunches.
+   - **Windows:** Double-click **`Start-AllInCode.bat`** in the repository root folder. It runs the full setup in one window: installs tools, builds `AllInCodeTray.exe` right in the repo root, deploys your Cloudflare Worker (reusing any saved Wrangler session or opening browser OAuth automatically with retries), lets you set your own **Admin Password** on first setup, auto-fills `configs/tray.local.json`, and launches **`AllInCodeTray.exe`** automatically. Re-running `Start-AllInCode.bat` after a `git pull` automatically detects the new commit, stops any running Tray, rebuilds, redeploys (preserving your secrets — with zero Enter prompts), and relaunches.
    - **Linux / macOS:** Run `./start.sh` (also auto-detects new commits after `git pull`).
 3. **Connect your AI Client:** On first launch, all 3 local connectors (**Local Node**, **Local CBM**, **Local Serena**) auto-register and auto-probe automatically. Right-click the blue **AI** tray icon → **Open Admin UI**, sign in with the **Admin Password** you created, and copy your **MCP Endpoint URL** and **OAuth Client ID / Client Secret** (or `MCP_CLIENT_TOKEN`) into Gemini, Claude, or your MCP client.
 
@@ -113,7 +113,7 @@ Self-contained zero-CDN Vanilla HTML/CSS/JS protected by Cloudflare Access or HM
 ## Unstable, Slow & Flaky Internet Resilience
 
 - **HTTP/2 Redundant Tunnel:** `setup-tunnel-windows.ps1` and `setup-tunnel-linux.sh` default to `cloudflared tunnel --protocol http2 --ha-connections 4 --retries 0 run --url http://127.0.0.1:8788` (token passed via `TUNNEL_TOKEN` env var) to survive UDP/QUIC throttling and packet loss.
-- **HTTPS-443 Outbound Poll Bridge:** `scripts/poll-bridge.mjs` runs 4 concurrent outbound HTTPS pollers against `/node-poll/*` for networks where `cloudflared` tunnels are blocked, forwarding `LOCAL_PROXY_AUTH_TOKEN` when configured.
+- **HTTPS-443 Outbound Poll Bridge:** `scripts/poll-bridge.mjs` runs **6 staggered outbound HTTPS-443 pollers** against `/node-poll/*` for networks where `cloudflared` tunnels are blocked, with Windows System Proxy auto-detection (`NODE_USE_ENV_PROXY=1`), gzip-compressed replies, local readiness gating, Serena `notifications/initialized` handshake completion, and tuned Gateway timeouts (`45 s` `tools/list`, `60 s` `tools/call`).
 - **Windows System Tray Supervisor:** `AllInCodeTray.exe` (compiled via built-in .NET `csc.exe`, ~21 KB, zero Electron) runs `mcp-proxy`, `Serena`, and `poll-bridge.mjs` completely hidden with a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object so exiting guarantees zero orphan processes. Optional `Start with Windows` toggle is **OFF by default**.
 - **Safe Adaptive Retry with Jitter:** Transient `502`/`503`/`504` and network/timeout errors retry up to 2 times (`~250 ms` → `~750 ms`) **only** on read-only tools (`readOnlyHint: true`) or calls carrying a `request_id` — never auto-retrying non-idempotent mutations.
 - **Per-Connector Circuit Breaker:** Opens after 3 consecutive network/timeout failures for `20 s` (fast-failing with `NODE_OFFLINE` in `< 5 ms`), then probes once in `HALF_OPEN`.

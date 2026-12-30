@@ -3,6 +3,7 @@ import {
   GatewayError,
   JSON_RPC_ERROR_CODES,
   JsonRpcMessageSchema,
+  SCRATCHPAD_GUIDANCE,
   isJsonRpcRequest,
   jsonRpcError,
   jsonRpcSuccess,
@@ -400,7 +401,14 @@ export async function handleMcpRequest(
         serverInfo: {
           name: GATEWAY_SERVICE_NAME,
           version: GATEWAY_VERSION
-        }
+        },
+        instructions: [
+          "AllInCode MCP Gateway coordinates four complementary tool layers:",
+          `1. Cloud Scratchpad (scratch_write/read/list/delete): ${SCRATCHPAD_GUIDANCE}`,
+          "2. Local Node (fs_tree, fs_read, fs_edit_safe, search_code, job_run/logs/stop, verify_project, git_push): safe workspace I/O with SHA-256 atomic edits, text/AST search, async build/test jobs, and verification.",
+          "3. Local CBM (Code Graph): whole-repository structural indexing, call/trace graphs, impact analysis, and architecture queries.",
+          "4. Local Serena (LSP): semantic symbol lookup, references, diagnostics, and symbol-level refactoring."
+        ].join(" ")
       });
 
       return jsonResponse(payload, {
