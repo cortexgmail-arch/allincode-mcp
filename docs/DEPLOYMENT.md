@@ -34,6 +34,7 @@ cd packages/gateway
 # Set encrypted Worker secrets
 npx wrangler secret put MASTER_KEY
 npx wrangler secret put MCP_CLIENT_TOKEN
+npx wrangler secret put NODE_BRIDGE_TOKEN
 npx wrangler secret put ADMIN_SECRET_PATH
 npx wrangler secret put ADMIN_PASSWORD
 # Optional: set CF_ACCESS_ENABLED="true" if protecting /<ADMIN_SECRET_PATH>/admin with Cloudflare Access
@@ -106,7 +107,7 @@ Open `https://<worker>.<subdomain>.workers.dev/<ADMIN_SECRET_PATH>/admin` and si
    - Keep **`git_push`** unchecked (`enabled=false`, **Lock from AI** checked) unless you explicitly intend to push from the Host Supervisor.
    - Check **Lock from AI** (`ai_locked`) on any tool you want to prevent AI sessions from toggling during `session_init`.
 3. **Tab 3 — Settings & Security:**
-   - Confirm Kill Switch is off, review `default_runtime` (`docker` with automatic `native` fallback when Docker is absent) and host ceilings (`MAX_CPU`, `MAX_RAM`, `MAX_DISK`, `15%` RAM safety margin).
+   - Confirm Kill Switch is off, review `default_runtime` (`docker` with automatic `native` fallback when Docker is absent; on Windows, `scripts/install.ps1` auto-checks/installs/starts Docker Desktop unless `-SkipDocker` is passed) and host ceilings (`MAX_CPU`, `MAX_RAM`, `MAX_DISK`, `15%` RAM safety margin).
    - Export a metadata-only backup (`Export Metadata` never contains `encrypted_auth_json`).
 
 ---

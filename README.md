@@ -57,7 +57,7 @@ Local / VPS Node (127.0.0.1:8788, never 0.0.0.0)
    cd allincode-mcp
    ```
 2. **Run the one-click launcher:**
-   - **Windows:** Double-click **`Start-AllInCode.bat`** in the repository root folder. It runs the full setup in one window: installs tools, builds `AllInCodeTray.exe` right in the repo root, deploys your Cloudflare Worker (reusing any saved Wrangler session or opening browser OAuth automatically with retries), lets you set your own **Admin Password** on first setup, auto-fills `configs/tray.local.json`, and launches **`AllInCodeTray.exe`** automatically. Re-running `Start-AllInCode.bat` after a `git pull` automatically detects the new commit, stops any running Tray, rebuilds, redeploys (preserving your secrets — with zero Enter prompts), and relaunches.
+   - **Windows:** Double-click **`Start-AllInCode.bat`** in the repository root folder. It runs the full setup in one window: installs tools, checks/installs/starts Docker Desktop for optional Linux containers (non-blocking — falls back to native if a reboot is needed), builds `AllInCodeTray.exe` right in the repo root, deploys your Cloudflare Worker (reusing any saved Wrangler session or opening browser OAuth automatically with retries), lets you set your own **Admin Password** on first setup, auto-fills `configs/tray.local.json`, and launches **`AllInCodeTray.exe`** automatically. Re-running `Start-AllInCode.bat` after a `git pull` automatically detects the new commit, stops any running Tray, rebuilds, redeploys (preserving your secrets — with zero Enter prompts), and relaunches.
    - **Linux / macOS:** Run `./start.sh` (also auto-detects new commits after `git pull`).
 3. **Connect your AI Client:** On first launch, all 3 local connectors (**Local Node**, **Local CBM**, **Local Serena**) auto-register and auto-probe automatically. Right-click the blue **AI** tray icon → **Open Admin UI**, sign in with the **Admin Password** you created, and copy your **MCP Endpoint URL** and **OAuth Client ID / Client Secret** (or `MCP_CLIENT_TOKEN`) into Gemini, Claude, or your MCP client.
 
@@ -66,13 +66,13 @@ Local / VPS Node (127.0.0.1:8788, never 0.0.0.0)
 ### Manual Step-by-Step (Power Users)
 
 #### 1. Local Install
-Installs npm dependencies, builds in dependency order (`shared → node-core → gateway`), downloads & SHA-256 verifies all companion binaries (`cloudflared`, `mcp-proxy`, `codebase-memory-mcp`, `ast-grep`, `rg`, `uv`), generates a random `LOCAL_PROXY_AUTH_TOKEN` for `configs/mcp-proxy.local.json`, and installs Serena LSP by default. On Windows, this step also compiles `AllInCodeTray.exe` right into the **repository root** plus a Desktop shortcut (`AllInCode MCP Tray.lnk` — gitignored):
+Installs npm dependencies, builds in dependency order (`shared → node-core → gateway`), downloads & SHA-256 verifies all companion binaries (`cloudflared`, `mcp-proxy`, `codebase-memory-mcp`, `ast-grep`, `rg`, `uv`), installs Serena LSP by default, checks/installs/starts Docker Desktop on Windows for isolated Linux containers (non-blocking if UAC or a first-time reboot is needed), and generates a random `LOCAL_PROXY_AUTH_TOKEN` for `configs/mcp-proxy.local.json`. On Windows, this step also compiles `AllInCodeTray.exe` right into the **repository root** plus a Desktop shortcut (`AllInCode MCP Tray.lnk` — gitignored):
 
 **Windows (PowerShell 5.1):**
 ```powershell
 .\scripts\install.ps1
-# Optional: skip Serena LSP
-# .\scripts\install.ps1 -SkipSerena
+# Optional: skip Serena LSP or Docker auto-setup
+# .\scripts\install.ps1 -SkipSerena -SkipDocker
 ```
 **Linux / macOS (Bash):**
 ```bash
@@ -113,7 +113,9 @@ Self-contained zero-CDN Vanilla HTML/CSS/JS protected by Cloudflare Access or HM
 ## Unstable, Slow & Flaky Internet Resilience
 
 - **HTTP/2 Redundant Tunnel:** `setup-tunnel-windows.ps1` and `setup-tunnel-linux.sh` default to `cloudflared tunnel --protocol http2 --ha-connections 4 --retries 0 run --url http://127.0.0.1:8788` (token passed via `TUNNEL_TOKEN` env var) to survive UDP/QUIC throttling and packet loss.
-- **HTTPS-443 Outbound Poll Bridge:** `scripts/poll-bridge.mjs` runs **6 staggered outbound HTTPS-443 pollers** against `/node-poll/*` for networks where `cloudflared` tunnels are blocked, with Windows System Proxy auto-detection (`NODE_USE_ENV_PROXY=1`), gzip-compressed replies, local readiness gating, Serena `notifications/initialized` handshake completion, and tuned Gateway timeouts (`45 s` `tools/list`, `60 s` `tools/call`).
+- **HTTPS-443 Outbound Poll Bridge:** `scripts/poll-bridge.mjs` runs **6 staggered outbound HTTPS-443 pollers** against `/node-poll/*` with **non-blocking parallel dispatch (`MAX_IN_FLIGHT = 24`)** (zero Head-of-Line Blocking) and **fair Round-Robin channel draining** in the Gateway across `node`, `cbm`, and `serena`, plus Windows System Proxy auto-detection (`NODE_USE_ENV_PROXY=1`), gzip-compressed replies, local readiness gating, Serena `notifications/initialized` handshake completion, and tuned Gateway timeouts (`45 s` `tools/list`, `60 s` `tools/call`).
+- **Smart Concurrency Backpressure & Async Verification:** Under heavy parallel bursts, `job_run` automatically clamps `wait_seconds` to `<= 1 s` when 2+ jobs are already running and `verify_project` clamps to `<= 2 s` when another verification is running (returning `status: "running"`, `ok: null`, and ANSI-stripped Vitest/Node/Python/Rust diagnostics once complete) so MCP clients never hit `DEADLINE_EXCEEDED`.
+- **Workspace Secret & Runtime Guardrails:** `fs_tree`, `search_code`, `fs_read`, and `fs_edit_safe` hide and block `*.local.json` secret configs (`ACCESS_DENIED` / HTTP 403), while `node_status` reports exact host shell syntax (`windows-powershell-5.1` with `;` vs `bash` with `&&`), Serena LSP availability/version, and native/WSL2 Docker Engine status.
 - **Windows System Tray Supervisor:** `AllInCodeTray.exe` (compiled via built-in .NET `csc.exe`, ~21 KB, zero Electron) runs `mcp-proxy`, `Serena`, and `poll-bridge.mjs` completely hidden with a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object so exiting guarantees zero orphan processes. Optional `Start with Windows` toggle is **OFF by default**.
 - **Safe Adaptive Retry with Jitter:** Transient `502`/`503`/`504` and network/timeout errors retry up to 2 times (`~250 ms` → `~750 ms`) **only** on read-only tools (`readOnlyHint: true`) or calls carrying a `request_id` — never auto-retrying non-idempotent mutations.
 - **Per-Connector Circuit Breaker:** Opens after 3 consecutive network/timeout failures for `20 s` (fast-failing with `NODE_OFFLINE` in `< 5 ms`), then probes once in `HALF_OPEN`.
