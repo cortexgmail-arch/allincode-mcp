@@ -13,6 +13,7 @@
 param(
     [switch]$SkipSerena,
     [switch]$WithSerena, # Backward-compat alias (Serena is now installed by default)
+    [switch]$WithDocker, # Opt-in: run pre-flight safety checks and auto-install WSL2 + Docker Desktop
     [switch]$SkipDocker,
     [switch]$Force,
     [switch]$DryRun
@@ -604,13 +605,86 @@ function Install-DockerDesktopSmart {
     return [PSCustomObject]@{ ExePath = (Resolve-DockerDesktopExe); RebootRequired = $rebootRequired }
 }
 
+function Test-PendingReboot {
+    $regPaths = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending',
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
+    )
+    foreach ($rp in $regPaths) {
+        if (Test-Path -LiteralPath $rp) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Test-HardwareVirtualizationEnabled {
+    try {
+        $cpu = Get-CimInstance -ClassName Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $cpu -and $null -ne $cpu.VirtualizationFirmwareEnabled) {
+            return [bool]$cpu.VirtualizationFirmwareEnabled
+        }
+    } catch {}
+    return $null
+}
+
+function Get-ConflictingAntivirusProducts {
+    $found = @()
+    try {
+        $products = Get-CimInstance -Namespace 'root\SecurityCenter2' -ClassName 'AntiVirusProduct' -ErrorAction SilentlyContinue
+        foreach ($p in $products) {
+            $name = [string]$p.displayName
+            if ($name -match 'Kaspersky|ESET|Avast|AVG|Bitdefender|Norton|McAfee') {
+                $found += $name
+            }
+        }
+    } catch {}
+    return $found
+}
+
+function Ensure-SafeWslConfig {
+    $wslCfgPath = Join-Path $env:USERPROFILE '.wslconfig'
+    if (Test-Path -LiteralPath $wslCfgPath) {
+        return
+    }
+    try {
+        $os = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue
+        $totalRamGb = if ($null -ne $os -and $os.TotalPhysicalMemory -gt 0) {
+            [math]::Floor($os.TotalPhysicalMemory / 1GB)
+        } else {
+            8
+        }
+        $logicalCpus = if ($null -ne $os -and $os.NumberOfLogicalProcessors -gt 0) {
+            [int]$os.NumberOfLogicalProcessors
+        } else {
+            2
+        }
+        $memCapGb = if ($totalRamGb -le 8) { 2 } elseif ($totalRamGb -le 16) { 4 } else { 6 }
+        $cpuCap = [math]::Max(1, [math]::Floor($logicalCpus / 2))
+        $content = @(
+            '[wsl2]'
+            "memory=${memCapGb}GB"
+            "processors=$cpuCap"
+            'swap=1GB'
+            'autoMemoryReclaim=gradual'
+        ) -join "`r`n"
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($wslCfgPath, $content + "`r`n", $utf8NoBom)
+        Write-Host "  [OK] Created safe $wslCfgPath (memory=${memCapGb}GB, processors=$cpuCap) to prevent WSL2 host starvation."
+    } catch {}
+}
+
 function Ensure-DockerRuntime {
     if ($SkipDocker) {
         Write-Host '  [SKIP] -SkipDocker passed; skipping Docker setup (native host runtime remains active).'
         return
     }
     if ($DryRun) {
-        Write-Host '  [DRY RUN] Would verify/install WSL2 (wsl --install --no-distribution + DISM fallback), install Docker Desktop (winget + direct installer fallback), refresh PATH, start Docker Desktop, and wait for Docker Engine.'
+        if ($WithDocker) {
+            Write-Host '  [DRY RUN] -WithDocker: would run pre-flight safety checks (pending reboot, BIOS VT-x/AMD-V, AV conflicts), create safe .wslconfig, install WSL2 + Docker Desktop, and wait for Docker Engine.'
+        } else {
+            Write-Host '  [DRY RUN] Safe default: would detect existing Docker daemon/installation without modifying Windows Hyper-V/WSL2 kernel features (pass -WithDocker to auto-install WSL2 + Docker Desktop).'
+        }
         return
     }
     Refresh-SessionPath
@@ -619,29 +693,64 @@ function Ensure-DockerRuntime {
         return
     }
 
-    # Step 1: Ensure WSL2 is enabled/ready first (Docker Desktop depends on it)
-    $wslResult = Ensure-Wsl2Ready
-    $rebootRequired = [bool]$wslResult.RebootRequired
-
-    # Step 2: Ensure Docker Desktop is installed (even if reboot is pending so 1 reboot finishes everything)
     $dockerExe = Resolve-DockerDesktopExe
-    if ($null -eq $dockerExe) {
+    if ($null -eq $dockerExe -and -not $WithDocker) {
+        Write-Host '  [INFO] Docker Desktop is not installed. Skipping automatic WSL2/Hyper-V changes by default to avoid OS/driver freezes.' -ForegroundColor Cyan
+        Write-Host '         Native host runtime is active. To run pre-flight checks & auto-install WSL2 + Docker Desktop, run: .\scripts\install.ps1 -WithDocker' -ForegroundColor Cyan
+        return
+    }
+
+    # Pre-flight safety checks before touching WSL2/Hyper-V or launching Docker Desktop
+    if (Test-PendingReboot) {
+        Write-Host '  [WARN] Windows has a pending reboot (from Windows Update or WSL feature servicing).' -ForegroundColor Yellow
+        Write-Host '         Skipping WSL2/Docker startup now to prevent a kernel freeze. Reboot Windows once, then re-run: .\scripts\install.ps1 -WithDocker' -ForegroundColor Yellow
+        return
+    }
+
+    $virtEnabled = Test-HardwareVirtualizationEnabled
+    if ($virtEnabled -eq $false) {
+        Write-Host '  [WARN] Hardware virtualization (Intel VT-x / AMD-V) is DISABLED in BIOS/UEFI.' -ForegroundColor Yellow
+        Write-Host '         Enable virtualization in BIOS first; skipping WSL2/Docker setup (native runtime remains active).' -ForegroundColor Yellow
+        return
+    }
+
+    $conflictAv = @(Get-ConflictingAntivirusProducts)
+    if ($conflictAv.Count -gt 0) {
+        Write-Host "  [WARN] Third-party antivirus detected ($($conflictAv -join ', ')). Its Hardware Virtualization feature can conflict with Hyper-V/WSL2 and freeze Windows." -ForegroundColor Yellow
+        Write-Host '         If WSL2 hangs, disable Hardware Virtualization in your antivirus settings or use native runtime (-SkipDocker).' -ForegroundColor Yellow
+    }
+
+    Ensure-SafeWslConfig
+
+    # Step 1: Ensure WSL2 is enabled/ready first (only when -WithDocker is explicitly requested)
+    $rebootRequired = $false
+    if ($WithDocker) {
+        $wslResult = Ensure-Wsl2Ready
+        $rebootRequired = [bool]$wslResult.RebootRequired
+    }
+
+    # Step 2: Ensure Docker Desktop is installed (when -WithDocker is explicitly requested)
+    if ($null -eq $dockerExe -and $WithDocker) {
         $installResult = Install-DockerDesktopSmart
         $dockerExe = $installResult.ExePath
         if ($installResult.RebootRequired) {
             $rebootRequired = $true
         }
         if ($null -eq $dockerExe) {
-            Write-Host '  [WARN] Docker Desktop could not be installed automatically. Install manually from https://www.docker.com/products/docker-desktop/ or re-run in Admin PowerShell: .\scripts\install.ps1 (native runtime remains active).' -ForegroundColor Yellow
+            Write-Host '  [WARN] Docker Desktop could not be installed automatically. Install manually from https://www.docker.com/products/docker-desktop/ or re-run in Admin PowerShell: .\scripts\install.ps1 -WithDocker (native runtime remains active).' -ForegroundColor Yellow
             return
         }
         Write-Host "  [OK] Docker Desktop installed at $dockerExe"
     }
 
+    if ($null -eq $dockerExe) {
+        return
+    }
+
     # Step 3: If Windows requires a reboot to activate WSL2/Hyper-V, instruct clearly instead of hanging
     if ($rebootRequired) {
         Write-Host '  [ACTION REQUIRED] WSL2 and Docker Desktop are installed, but Windows requires ONE reboot to activate the WSL2 kernel.' -ForegroundColor Yellow
-        Write-Host "  After rebooting, open Docker Desktop (or run '.\scripts\install.ps1') and restart AllInCodeTray.exe so node_status reports docker: true." -ForegroundColor Yellow
+        Write-Host "  After rebooting, open Docker Desktop (or run '.\scripts\install.ps1 -WithDocker') and restart AllInCodeTray.exe so node_status reports docker: true." -ForegroundColor Yellow
         return
     }
 
@@ -673,14 +782,7 @@ function Ensure-DockerRuntime {
     }
 
     # Step 5: Smart diagnostic if Engine still did not come up
-    $virtHint = ''
-    try {
-        $cpu = Get-CimInstance -ClassName Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($null -ne $cpu -and $cpu.VirtualizationFirmwareEnabled -eq $false) {
-            $virtHint = ' Hardware virtualization (Intel VT-x / AMD-V) appears DISABLED in BIOS/UEFI.'
-        }
-    } catch {}
-    Write-Host "  [WARN] Docker Desktop is installed and started, but Docker Engine did not respond within 90s.$virtHint" -ForegroundColor Yellow
+    Write-Host "  [WARN] Docker Desktop is installed and started, but Docker Engine did not respond within 90s." -ForegroundColor Yellow
     Write-Host "  Next step: accept any first-run prompt inside the Docker Desktop window (or reboot once if WSL2 was just installed), verify with 'docker info', then restart AllInCodeTray.exe. Native runtime remains active in the meantime." -ForegroundColor Yellow
 }
 

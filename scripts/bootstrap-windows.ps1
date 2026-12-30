@@ -9,6 +9,7 @@
 [CmdletBinding()]
 param(
     [switch]$SkipSerena,
+    [switch]$WithDocker,
     [switch]$SkipDocker,
     [switch]$ForceSetup,
     [switch]$DryRun
@@ -112,6 +113,7 @@ if ($needInstall) {
     Write-Host "`n[Step 1/2] Installing dependencies, tools, and AllInCodeTray.exe..."
     $installArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'install.ps1'))
     if ($SkipSerena) { $installArgs += '-SkipSerena' }
+    if ($WithDocker) { $installArgs += '-WithDocker' }
     if ($SkipDocker) { $installArgs += '-SkipDocker' }
     & powershell.exe @installArgs
     if ($LASTEXITCODE -ne 0) {
