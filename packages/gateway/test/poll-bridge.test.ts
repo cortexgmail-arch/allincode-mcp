@@ -112,4 +112,33 @@ describe("OutboundPollBroker & dedicated NODE_BRIDGE_TOKEN", () => {
       legacyHarness.close();
     }
   });
+
+  it("auto-seeds all 3 default poll connectors (local-node, local-cbm, local-serena) without UNIQUE(prefix) collision", async () => {
+    const harness = createTestGatewayHarness({
+      NODE_BRIDGE_TOKEN: "bridge-autoseed-token"
+    });
+    try {
+      const resp = await worker.fetch(
+        new Request("https://gw.example.test/node-poll/next", {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer bridge-autoseed-token",
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            channels: ["local-node", "local-cbm", "local-serena"],
+            wait_ms: 500
+          })
+        }),
+        harness.env
+      );
+      expect(resp.status).toBe(204);
+      const connectors = harness.doInstance.getStore().listConnectors();
+      const ids = connectors.map((c) => c.id).sort();
+      expect(ids).toEqual(["local-cbm", "local-node", "local-serena"]);
+      expect(connectors.every((c) => c.enabled && !c.read_only)).toBe(true);
+    } finally {
+      harness.close();
+    }
+  });
 });

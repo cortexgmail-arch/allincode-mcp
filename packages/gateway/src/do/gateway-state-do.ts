@@ -112,7 +112,7 @@ export class GatewayStateDO implements DurableObject {
   }
 
   private async ensureDefaultPollConnectors(channels: string[]): Promise<void> {
-    if (this.store.getSetting("auto_seeded_poll_connectors") === "1") {
+    if (this.store.getSetting("auto_seeded_poll_connectors_v2") === "1") {
       return;
     }
     const masterKey = this.env.MASTER_KEY?.trim();
@@ -120,45 +120,56 @@ export class GatewayStateDO implements DurableObject {
       return;
     }
     const canonicalDefaults = [
-      { channel: "local-node", name: "Local Node (FS, Search, Jobs)" },
-      { channel: "local-cbm", name: "Local CBM (Code Graph)" },
-      { channel: "local-serena", name: "Local Serena (LSP)" }
+      { channel: "local-node", name: "Local Node (FS, Search, Jobs)", prefix: "local-node" },
+      { channel: "local-cbm", name: "Local CBM (Code Graph)", prefix: "local-cbm" },
+      { channel: "local-serena", name: "Local Serena (LSP)", prefix: "local-serena" }
     ];
     const matching = canonicalDefaults.filter((d) => channels.includes(d.channel));
     if (matching.length === 0) {
       return;
     }
-    const existingTunnelNodes = this.store
-      .listConnectors()
-      .filter((c) => c.type === "tunnel_node");
-    if (existingTunnelNodes.length > 0) {
-      this.store.setSetting("auto_seeded_poll_connectors", "1");
+    const existingConnectors = this.store.listConnectors();
+    // If user already configured non-default custom tunnel_node connectors, respect their setup
+    const canonicalIds = new Set(canonicalDefaults.map((d) => d.channel));
+    const hasCustomTunnelNode = existingConnectors.some(
+      (c) => c.type === "tunnel_node" && !canonicalIds.has(c.id)
+    );
+    if (hasCustomTunnelNode) {
+      this.store.setSetting("auto_seeded_poll_connectors_v2", "1");
       return;
     }
 
-    const keyVersion = this.store.getActiveKeyVersion();
-    const emptyAuthEnvelope = await encryptEnvelope(
-      JSON.stringify({ headers: {} }),
-      masterKey,
-      keyVersion
+    const existingIds = new Set(existingConnectors.map((c) => c.id));
+    const existingPrefixes = new Set(existingConnectors.map((c) => c.prefix));
+    const toCreate = matching.filter(
+      (item) => !existingIds.has(item.channel) && !existingPrefixes.has(item.prefix)
     );
-    for (const item of matching) {
-      this.store.createConnector({
-        id: item.channel,
-        name: item.name,
-        prefix: "",
-        type: "tunnel_node",
-        endpoint_url: `poll://${item.channel}`,
-        encrypted_auth_json: emptyAuthEnvelope,
-        token_hint: "poll-bridge",
-        key_version: keyVersion,
-        enabled: true,
-        read_only: false,
-        read_only_overrides: {}
-      });
+
+    if (toCreate.length > 0) {
+      const keyVersion = this.store.getActiveKeyVersion();
+      const emptyAuthEnvelope = await encryptEnvelope(
+        JSON.stringify({ headers: {} }),
+        masterKey,
+        keyVersion
+      );
+      for (const item of toCreate) {
+        this.store.createConnector({
+          id: item.channel,
+          name: item.name,
+          prefix: item.prefix,
+          type: "tunnel_node",
+          endpoint_url: `poll://${item.channel}`,
+          encrypted_auth_json: emptyAuthEnvelope,
+          token_hint: "poll-bridge",
+          key_version: keyVersion,
+          enabled: true,
+          read_only: false,
+          read_only_overrides: {}
+        });
+      }
+      this.invalidateToolsCache();
     }
-    this.store.setSetting("auto_seeded_poll_connectors", "1");
-    this.invalidateToolsCache();
+    this.store.setSetting("auto_seeded_poll_connectors_v2", "1");
   }
 
   private triggerAutoProbeEmptyPollConnectors(channels: string[]): void {
@@ -194,27 +205,29 @@ export class GatewayStateDO implements DurableObject {
       // Wait briefly so the current /node-poll/next call is parked in pollBroker.waitForNext
       await new Promise((r) => setTimeout(r, 150));
       setActivePollBroker(this.pollBroker);
-      for (const connector of candidates) {
-        try {
-          const probeRes = await probeConnector(connector, {}, allowLoopbackDev);
-          if (probeRes.ok && probeRes.catalog && probeRes.catalog.tools.length > 0) {
-            this.store.updateConnector(connector.id, {
-              cached_tools_json: JSON.stringify(probeRes.catalog),
-              last_seen_at: this.store.now(),
-              last_error: null
-            });
-            this.invalidateToolsCache();
-          } else if (!probeRes.ok && probeRes.error_detail) {
-            this.store.updateConnector(connector.id, {
-              last_error: `${probeRes.error_category ?? "ERROR"}: ${probeRes.error_detail}`
-            });
+      await Promise.all(
+        candidates.map(async (connector) => {
+          try {
+            const probeRes = await probeConnector(connector, {}, allowLoopbackDev);
+            if (probeRes.ok && probeRes.catalog && probeRes.catalog.tools.length > 0) {
+              this.store.updateConnector(connector.id, {
+                cached_tools_json: JSON.stringify(probeRes.catalog),
+                last_seen_at: this.store.now(),
+                last_error: null
+              });
+              this.invalidateToolsCache();
+            } else if (!probeRes.ok && probeRes.error_detail) {
+              this.store.updateConnector(connector.id, {
+                last_error: `${probeRes.error_category ?? "ERROR"}: ${probeRes.error_detail}`
+              });
+            }
+          } catch {
+            // Non-fatal; will retry on next poll window after cooldown
+          } finally {
+            this.autoProbingConnectors.delete(connector.id);
           }
-        } catch {
-          // Non-fatal; will retry on next poll window after cooldown
-        } finally {
-          this.autoProbingConnectors.delete(connector.id);
-        }
-      }
+        })
+      );
     })();
 
     if (typeof this.ctx.waitUntil === "function") {
