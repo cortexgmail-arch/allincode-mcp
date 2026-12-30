@@ -578,14 +578,22 @@ export async function verifyProject(
       record.error = err instanceof Error ? err : new Error(String(err));
     });
 
+  let runningVerifyCount = 0;
+  for (const rec of activeVerifyJobs.values()) {
+    if (rec.result === null && rec.error === null) {
+      runningVerifyCount++;
+    }
+  }
+
   activeVerifyJobs.set(verifyId, record);
 
-  if (waitSeconds > 0) {
+  const effectiveWaitSeconds = runningVerifyCount >= 1 ? Math.min(waitSeconds, 2) : waitSeconds;
+  if (effectiveWaitSeconds > 0) {
     let timer: ReturnType<typeof setTimeout> | null = null;
     await Promise.race([
       record.donePromise,
       new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, waitSeconds * 1000);
+        timer = setTimeout(resolve, effectiveWaitSeconds * 1000);
       })
     ]);
     if (timer) clearTimeout(timer);

@@ -499,12 +499,13 @@ export class JobManager {
     this.jobs.set(jobId, record);
     this.idempotency.set(scopeKey, { argsSha256, jobId });
 
-    if (waitSeconds > 0) {
+    const effectiveWaitSeconds = runningCount >= 2 ? Math.min(waitSeconds, 1) : waitSeconds;
+    if (effectiveWaitSeconds > 0) {
       let waitTimer: ReturnType<typeof setTimeout> | null = null;
       await Promise.race([
         record.exitPromise,
         new Promise<void>((resolve) => {
-          waitTimer = setTimeout(resolve, waitSeconds * 1000);
+          waitTimer = setTimeout(resolve, effectiveWaitSeconds * 1000);
         })
       ]);
       if (waitTimer) {

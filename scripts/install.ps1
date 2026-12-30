@@ -13,6 +13,7 @@
 param(
     [switch]$SkipSerena,
     [switch]$WithSerena, # Backward-compat alias (Serena is now installed by default)
+    [switch]$SkipDocker,
     [switch]$Force,
     [switch]$DryRun
 )
@@ -373,6 +374,111 @@ function Build-TraySupervisor {
     }
 }
 
+function Test-DockerDaemonReady {
+    $dockerCmd = Get-Command 'docker' -ErrorAction SilentlyContinue
+    if ($null -ne $dockerCmd) {
+        try {
+            $ver = (& $dockerCmd.Source info --format '{{.ServerVersion}}' 2>$null | Out-String).Trim()
+            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($ver)) {
+                return $true
+            }
+        } catch {}
+    }
+    $wslCmd = Get-Command 'wsl.exe' -ErrorAction SilentlyContinue
+    if ($null -ne $wslCmd) {
+        try {
+            $rawDistros = (& $wslCmd.Source -l -q 2>$null | Out-String) -replace "`0", ''
+            $distros = $rawDistros -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object {
+                $_ -ne '' -and $_ -notmatch '^docker-desktop'
+            }
+            foreach ($d in $distros) {
+                $ver = (& $wslCmd.Source -d $d -- docker info --format '{{.ServerVersion}}' 2>$null | Out-String).Trim()
+                if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($ver)) {
+                    return $true
+                }
+                $verSudo = (& $wslCmd.Source -d $d -- sudo -n docker info --format '{{.ServerVersion}}' 2>$null | Out-String).Trim()
+                if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($verSudo)) {
+                    return $true
+                }
+            }
+        } catch {}
+    }
+    return $false
+}
+
+function Resolve-DockerDesktopExe {
+    $candidates = @(
+        (Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'),
+        (Join-Path $env:LOCALAPPDATA 'Programs\Docker\Docker\Docker Desktop.exe')
+    )
+    foreach ($p in $candidates) {
+        if (-not [string]::IsNullOrWhiteSpace($p) -and (Test-Path -LiteralPath $p)) {
+            return $p
+        }
+    }
+    return $null
+}
+
+function Ensure-DockerRuntime {
+    if ($SkipDocker) {
+        Write-Host '  [SKIP] -SkipDocker passed; skipping Docker setup (native host runtime remains active).'
+        return
+    }
+    if ($DryRun) {
+        Write-Host '  [DRY RUN] Would check Docker daemon (native/WSL2); if missing, install Docker Desktop via winget or start Docker Desktop if stopped.'
+        return
+    }
+    if (Test-DockerDaemonReady) {
+        Write-Host '  [OK] Docker Engine is running (Linux container runtime ready).'
+        return
+    }
+
+    $dockerExe = Resolve-DockerDesktopExe
+    if ($null -eq $dockerExe) {
+        $wingetCmd = Get-Command 'winget' -ErrorAction SilentlyContinue
+        if ($null -eq $wingetCmd) {
+            Write-Host '  [WARN] Docker is not installed and winget is unavailable. Install Docker Desktop manually from https://www.docker.com/products/docker-desktop/ (native runtime remains active).' -ForegroundColor Yellow
+            return
+        }
+        Write-Host '  Docker not found. Installing Docker Desktop via winget (optional Linux container runtime)...'
+        try {
+            & $wingetCmd.Source install -e --id Docker.DockerDesktop --accept-package-agreements --accept-source-agreements --silent
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "  [WARN] winget Docker Desktop install exited with code $LASTEXITCODE (UAC declined, reboot pending, or already installed). Continuing with native runtime." -ForegroundColor Yellow
+            }
+        } catch {
+            Write-Host "  [WARN] Could not auto-install Docker Desktop: $($_.Exception.Message). Continuing with native runtime." -ForegroundColor Yellow
+        }
+        $dockerExe = Resolve-DockerDesktopExe
+        if ($null -eq $dockerExe) {
+            Write-Host '  [WARN] Docker Desktop executable not detected after install attempt. If a reboot or manual install is required, finish it and restart AllInCodeTray.exe (native runtime remains active).' -ForegroundColor Yellow
+            return
+        }
+    }
+
+    $runningDocker = Get-Process -Name 'Docker Desktop' -ErrorAction SilentlyContinue
+    if (-not $runningDocker) {
+        Write-Host "  Starting Docker Desktop ($dockerExe)..."
+        try {
+            Start-Process -FilePath $dockerExe -ErrorAction SilentlyContinue
+        } catch {
+            Write-Host "  [WARN] Could not start Docker Desktop: $($_.Exception.Message). Continuing with native runtime." -ForegroundColor Yellow
+            return
+        }
+    } else {
+        Write-Host '  Docker Desktop process is running; waiting briefly for Docker Engine...'
+    }
+
+    for ($i = 0; $i -lt 5; $i++) {
+        Start-Sleep -Seconds 5
+        if (Test-DockerDaemonReady) {
+            Write-Host '  [OK] Docker Desktop started and Docker Engine is ready.'
+            return
+        }
+    }
+    Write-Host '  [WARN] Docker Desktop is installed/starting, but Docker Engine is not ready yet. On first-time install, restart Windows or finish Docker Desktop onboarding once. AllInCode will use native runtime until Docker is ready.' -ForegroundColor Yellow
+}
+
 Write-Host "=== AllInCode Local Installer (Windows/$WinArch) ==="
 Write-Host "RepoRoot : $RepoRoot"
 Write-Host "BinDir   : $BinDir"
@@ -388,12 +494,12 @@ if ($DryRun) {
         throw 'Node.js and npm are required. Install Node 22+ from https://nodejs.org/'
     }
     New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
-    Write-Host "`n[1/6] Installing npm workspace dependencies..."
+    Write-Host "`n[1/7] Installing npm workspace dependencies..."
     Push-Location $RepoRoot
     try {
         npm install
         if ($LASTEXITCODE -ne 0) { throw "npm install failed (exit $LASTEXITCODE)" }
-        Write-Host "`n[2/6] Building monorepo packages (shared -> node-core -> gateway)..."
+        Write-Host "`n[2/7] Building monorepo packages (shared -> node-core -> gateway)..."
         npm run build
         if ($LASTEXITCODE -ne 0) { throw "npm run build failed (exit $LASTEXITCODE)" }
     } finally {
@@ -401,12 +507,12 @@ if ($DryRun) {
     }
 }
 
-Write-Host "`n[3/6] Staging native binaries into tools/bin/..."
+Write-Host "`n[3/7] Staging native binaries into tools/bin/..."
 foreach ($spec in $BinarySpecs) {
     Install-ReleaseBinary -Spec $spec
 }
 
-Write-Host "`n[4/6] Serena LSP setup..."
+Write-Host "`n[4/7] Serena LSP setup..."
 if ($SkipSerena -and -not $WithSerena) {
     Write-Host '  [SKIP] -SkipSerena passed; skipping Serena LSP (GPL-3.0 standalone external process).'
 } elseif ($DryRun) {
@@ -434,10 +540,13 @@ if ($SkipSerena -and -not $WithSerena) {
     }
 }
 
-Write-Host "`n[5/6] Generating local mcp-proxy config..."
+Write-Host "`n[5/7] Docker runtime setup (optional Linux containers)..."
+Ensure-DockerRuntime
+
+Write-Host "`n[6/7] Generating local mcp-proxy config..."
 Write-LocalProxyConfig
 
-Write-Host "`n[6/6] Building native Windows System Tray supervisor..."
+Write-Host "`n[7/7] Building native Windows System Tray supervisor..."
 Build-TraySupervisor
 
 Write-Host "`nDone. AllInCodeTray.exe is ready in the repo root (and Desktop shortcut)."

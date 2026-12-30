@@ -170,6 +170,47 @@ describe("JobManager (job_run, job_logs, job_stop)", () => {
     expect(fullLog).toContain("[...LOG TRUNCATED AT 4 MB...]");
     expect(fullLog).not.toContain("\uFFFD");
   }, 20_000);
+
+  it("applies smart wait_seconds backpressure when 2+ jobs are already running concurrently", async () => {
+    const sleepCmd =
+      process.platform === "win32"
+        ? "Start-Sleep -Seconds 20"
+        : "sleep 20";
+
+    const j1 = await manager.runJob(tmpRoot, {
+      command: sleepCmd,
+      wait_seconds: 0,
+      timeout_seconds: 30,
+      request_id: "job-bp-1"
+    });
+    const j2 = await manager.runJob(tmpRoot, {
+      command: sleepCmd,
+      wait_seconds: 0,
+      timeout_seconds: 30,
+      request_id: "job-bp-2"
+    });
+    expect(j1.status).toBe("running");
+    expect(j2.status).toBe("running");
+
+    const startedAt = Date.now();
+    const j3 = await manager.runJob(tmpRoot, {
+      command: sleepCmd,
+      wait_seconds: 10,
+      timeout_seconds: 30,
+      request_id: "job-bp-3"
+    });
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(j3.status).toBe("running");
+    // Backpressure clamps wait_seconds from 10s down to <= 1s under concurrent load
+    expect(elapsedMs).toBeLessThan(4000);
+
+    await Promise.all([
+      manager.stopJob(j1.job_id),
+      manager.stopJob(j2.job_id),
+      manager.stopJob(j3.job_id)
+    ]);
+  }, 15_000);
 });
 
 describe("verify_project", () => {
