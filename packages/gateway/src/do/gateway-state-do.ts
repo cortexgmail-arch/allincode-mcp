@@ -189,7 +189,7 @@ export class GatewayStateDO implements DurableObject {
       if (cached.tools.length > 0) return false;
       if (this.autoProbingConnectors.has(c.id)) return false;
       const lastTry = this.autoProbeLastAttempt.get(c.id) ?? 0;
-      return now - lastTry >= 30_000;
+      return now - lastTry >= 10_000;
     });
 
     if (candidates.length === 0) {
@@ -202,8 +202,8 @@ export class GatewayStateDO implements DurableObject {
     }
 
     const runProbes = (async () => {
-      // Wait briefly so the current /node-poll/next call is parked in pollBroker.waitForNext
-      await new Promise((r) => setTimeout(r, 150));
+      // Wait briefly so local mcp-proxy (node + cbm) and Serena finish booting & pollers are parked
+      await new Promise((r) => setTimeout(r, 3_000));
       setActivePollBroker(this.pollBroker);
       await Promise.all(
         candidates.map(async (connector) => {

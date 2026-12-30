@@ -21,6 +21,39 @@ $TrayExe = Join-Path $RepoRoot 'AllInCodeTray.exe'
 $ProxyExe = Join-Path $RepoRoot 'tools\bin\mcp-proxy.exe'
 $ProxyCfg = Join-Path $RepoRoot 'configs\mcp-proxy.local.json'
 $TrayCfgPath = Join-Path $RepoRoot 'configs\tray.local.json'
+$StampPath = Join-Path $RepoRoot 'logs\.last-built-commit'
+
+function Get-GitHead {
+    if (-not (Get-Command 'git' -ErrorAction SilentlyContinue)) { return '' }
+    try {
+        $head = (& git -C $RepoRoot rev-parse HEAD 2>$null | Out-String).Trim()
+        if ($LASTEXITCODE -eq 0 -and $head.Length -ge 7) { return $head }
+    } catch {}
+    return ''
+}
+
+function Get-LastBuiltCommit {
+    if (-not (Test-Path -LiteralPath $StampPath)) { return '' }
+    try { return (Get-Content -LiteralPath $StampPath -Raw -Encoding UTF8).Trim() } catch { return '' }
+}
+
+function Save-LastBuiltCommit {
+    param([string]$Commit)
+    if ([string]::IsNullOrWhiteSpace($Commit)) { return }
+    $logDir = Split-Path -Parent $StampPath
+    if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($StampPath, $Commit + "`n", $utf8NoBom)
+}
+
+function Stop-RunningTray {
+    $procs = Get-Process -Name 'AllInCodeTray' -ErrorAction SilentlyContinue
+    if ($procs) {
+        Write-Host '  Stopping running AllInCodeTray.exe before rebuild...'
+        $procs | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 600
+    }
+}
 
 function Test-IsInstalled {
     return (Test-Path -LiteralPath $TrayExe) -and (Test-Path -LiteralPath $ProxyExe) -and (Test-Path -LiteralPath $ProxyCfg)
@@ -55,16 +88,26 @@ if (-not (Get-Command 'node' -ErrorAction SilentlyContinue) -or -not (Get-Comman
     exit 1
 }
 
-$needInstall = $ForceSetup -or (-not (Test-IsInstalled))
-$needDeploy = $ForceSetup -or (-not (Test-IsDeployed))
+$currentCommit = Get-GitHead
+$lastBuiltCommit = Get-LastBuiltCommit
+$commitChanged = (-not [string]::IsNullOrWhiteSpace($currentCommit)) -and ($currentCommit -ne $lastBuiltCommit)
+
+$needInstall = $ForceSetup -or (-not (Test-IsInstalled)) -or $commitChanged
+$needDeploy = $ForceSetup -or (-not (Test-IsDeployed)) -or $commitChanged
 
 if ($DryRun) {
+    Write-Host "[DRY RUN] currentCommit=$currentCommit, lastBuiltCommit=$lastBuiltCommit, commitChanged=$commitChanged"
     Write-Host "[DRY RUN] needInstall=$needInstall, needDeploy=$needDeploy"
     Write-Host "[DRY RUN] Would run install.ps1 (if needed) -> deploy-cloudflare.ps1 (if needed) -> launch $TrayExe"
     exit 0
 }
 
+if ($commitChanged -and (Test-IsInstalled)) {
+    Write-Host "`n[UPDATE DETECTED] New code commit ($($currentCommit.Substring(0,7))) detected since last build. Rebuilding & redeploying..."
+}
+
 if ($needInstall) {
+    Stop-RunningTray
     Write-Host "`n[Step 1/2] Installing dependencies, tools, and AllInCodeTray.exe..."
     $installArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'install.ps1'))
     if ($SkipSerena) { $installArgs += '-SkipSerena' }
@@ -80,11 +123,13 @@ if ($needDeploy) {
     if ($LASTEXITCODE -ne 0) {
         throw "deploy-cloudflare.ps1 failed with exit code $LASTEXITCODE"
     }
+    Save-LastBuiltCommit -Commit $currentCommit
     # deploy-cloudflare.ps1 already prompts to launch AllInCodeTray.exe and holds the window open
     exit 0
 }
 
+Save-LastBuiltCommit -Commit $currentCommit
 # Already installed and deployed: launch AllInCodeTray.exe directly
-Write-Host "`nAllInCode MCP is already set up. Launching AllInCodeTray.exe..."
+Write-Host "`nAllInCode MCP is already up to date. Launching AllInCodeTray.exe..."
 Start-Process -FilePath $TrayExe -WorkingDirectory $RepoRoot
 exit 0
