@@ -2,8 +2,8 @@
 <#
 .SYNOPSIS
     One-command Cloudflare Worker + Durable Object SQLite deployer (Windows PowerShell 5.1).
-    Supports CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID (env or masked prompt)
-    OR browser OAuth via `npx wrangler login`. Preserves existing secrets on redeploy
+    Uses CLOUDFLARE_API_TOKEN env var when set, otherwise reuses any existing Wrangler OAuth
+    session or opens browser OAuth automatically. Preserves existing secrets on redeploy
     unless -RotateSecrets is passed, and pipes secrets without trailing CRLF.
 #>
 
@@ -246,9 +246,9 @@ Write-Host "GatewayDir : $GatewayDir"
 if ($DryRun) {
     Write-Host "`n[DRY RUN] Would authenticate via:"
     if ($UseBrowserLogin) {
-        Write-Host '  npx wrangler login'
+        Write-Host '  node wrangler.js login (auto browser OAuth with retry)'
     } else {
-        Write-Host '  CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID env vars (or masked prompt), fallback npx wrangler login'
+        Write-Host '  CLOUDFLARE_API_TOKEN env var if set, otherwise reuse saved Wrangler session or auto browser OAuth'
     }
     Write-Host "`n[DRY RUN] Would inspect existing Worker secrets via `wrangler secret list`."
     if ($RotateSecrets) {

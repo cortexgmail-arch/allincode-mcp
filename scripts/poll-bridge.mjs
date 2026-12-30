@@ -8,7 +8,7 @@
  *     its local MCP server actually responds 200 OK to `initialize`)
  *   - Automatic `Mcp-Session-Id` handshake caching (including stateless caching
  *     for `mcp-proxy` so `node` & `cbm` never waste extra `initialize` calls)
- *   - Deduplicated session init and bounded timeouts (< Gateway's 15s timeout)
+ *   - Deduplicated session init and bounded timeouts (< Gateway's 30s/45s timeouts)
  */
 
 import { gzipSync } from "node:zlib";
@@ -89,6 +89,60 @@ const lastReadinessNote = new Map();
 const sessionCache = new Map(); // channel -> Mcp-Session-Id | STATELESS_SESSION
 const sessionInitInFlight = new Map(); // channel -> Promise<string | null>
 
+async function sendLocalInitialize(channel, targetUrl, timeoutMs, idPrefix) {
+  const resp = await fetch(targetUrl, {
+    method: "POST",
+    signal: AbortSignal.timeout(timeoutMs),
+    headers: {
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+      "mcp-protocol-version": "2025-11-25",
+      ...buildLocalAuthHeaders(channel)
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: `${idPrefix}_${Date.now()}`,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-11-25",
+        capabilities: {},
+        clientInfo: { name: "allincode-poll-bridge", version: "1.0.0" }
+      }
+    })
+  });
+
+  const sid = resp.headers.get("mcp-session-id");
+  await resp.text().catch(() => "");
+  if (!resp.ok) {
+    return { ok: false, status: resp.status, sid: null };
+  }
+
+  if (sid) {
+    sessionCache.set(channel, sid);
+    // Send notifications/initialized (required by strict Streamable HTTP servers like Serena)
+    await fetch(targetUrl, {
+      method: "POST",
+      signal: AbortSignal.timeout(Math.min(timeoutMs, 5_000)),
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        "mcp-protocol-version": "2025-11-25",
+        "mcp-session-id": sid,
+        ...buildLocalAuthHeaders(channel)
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        method: "notifications/initialized",
+        params: {}
+      })
+    }).catch(() => {});
+    return { ok: true, status: resp.status, sid };
+  }
+
+  sessionCache.set(channel, STATELESS_SESSION);
+  return { ok: true, status: resp.status, sid: null };
+}
+
 async function ensureLocalSession(channel, targetUrl) {
   const cached = sessionCache.get(channel);
   if (cached) {
@@ -99,57 +153,11 @@ async function ensureLocalSession(channel, targetUrl) {
   if (existingPromise) return existingPromise;
 
   const initPromise = (async () => {
-    const initResp = await fetch(targetUrl, {
-      method: "POST",
-      signal: AbortSignal.timeout(10_000),
-      headers: {
-        "content-type": "application/json",
-        accept: "application/json, text/event-stream",
-        "mcp-protocol-version": "2025-11-25",
-        ...buildLocalAuthHeaders(channel)
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: `init_${Date.now()}`,
-        method: "initialize",
-        params: {
-          protocolVersion: "2025-11-25",
-          capabilities: {},
-          clientInfo: { name: "allincode-poll-bridge", version: "1.0.0" }
-        }
-      })
-    });
-
-    const sid = initResp.headers.get("mcp-session-id");
-    await initResp.text().catch(() => "");
-    if (!initResp.ok) {
-      throw new Error(`Local initialize failed for '${channel}' with HTTP ${initResp.status}.`);
+    const res = await sendLocalInitialize(channel, targetUrl, 10_000, "init");
+    if (!res.ok) {
+      throw new Error(`Local initialize failed for '${channel}' with HTTP ${res.status}.`);
     }
-
-    if (sid) {
-      sessionCache.set(channel, sid);
-      // Send notifications/initialized (required by strict Streamable HTTP servers like Serena)
-      await fetch(targetUrl, {
-        method: "POST",
-        signal: AbortSignal.timeout(5_000),
-        headers: {
-          "content-type": "application/json",
-          accept: "application/json, text/event-stream",
-          "mcp-protocol-version": "2025-11-25",
-          "mcp-session-id": sid,
-          ...buildLocalAuthHeaders(channel)
-        },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          method: "notifications/initialized",
-          params: {}
-        })
-      }).catch(() => {});
-      return sid;
-    }
-
-    sessionCache.set(channel, STATELESS_SESSION);
-    return null;
+    return res.sid;
   })();
 
   sessionInitInFlight.set(channel, initPromise);
@@ -163,55 +171,9 @@ async function ensureLocalSession(channel, targetUrl) {
 }
 
 async function probeLocalChannelReady(channel) {
-  const targetUrl = CHANNELS[channel];
   try {
-    const resp = await fetch(targetUrl, {
-      method: "POST",
-      signal: AbortSignal.timeout(4_000),
-      headers: {
-        "content-type": "application/json",
-        accept: "application/json, text/event-stream",
-        "mcp-protocol-version": "2025-11-25",
-        ...buildLocalAuthHeaders(channel)
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: `ready_${Date.now()}`,
-        method: "initialize",
-        params: {
-          protocolVersion: "2025-11-25",
-          capabilities: {},
-          clientInfo: { name: "allincode-poll-bridge", version: "1.0.0" }
-        }
-      })
-    });
-    const sid = resp.headers.get("mcp-session-id");
-    await resp.text().catch(() => "");
-    if (resp.ok) {
-      if (sid) {
-        sessionCache.set(channel, sid);
-        await fetch(targetUrl, {
-          method: "POST",
-          signal: AbortSignal.timeout(4_000),
-          headers: {
-            "content-type": "application/json",
-            accept: "application/json, text/event-stream",
-            "mcp-protocol-version": "2025-11-25",
-            "mcp-session-id": sid,
-            ...buildLocalAuthHeaders(channel)
-          },
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            method: "notifications/initialized",
-            params: {}
-          })
-        }).catch(() => {});
-      } else {
-        sessionCache.set(channel, STATELESS_SESSION);
-      }
-      return { ok: true, note: "200 OK" };
-    }
-    return { ok: false, note: `HTTP ${resp.status}` };
+    const res = await sendLocalInitialize(channel, CHANNELS[channel], 4_000, "ready");
+    return res.ok ? { ok: true, note: "200 OK" } : { ok: false, note: `HTTP ${res.status}` };
   } catch (err) {
     return { ok: false, note: String(err?.cause?.code || err?.message || err) };
   }
@@ -334,6 +296,20 @@ async function submitReplyWithRetry(reqId, result) {
   }
 }
 
+async function dispatchAndReply(job) {
+  let result;
+  try {
+    result = await forwardToLocal(job);
+  } catch (err) {
+    result = {
+      status: 502,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ error: String(err?.message || err) })
+    };
+  }
+  await submitReplyWithRetry(job.req_id, result);
+}
+
 async function announceChannelNow(channel) {
   // Send a short long-poll so GatewayStateDO immediately auto-seeds & probes the newly ready channel
   try {
@@ -347,18 +323,7 @@ async function announceChannelNow(channel) {
       body: JSON.stringify({ channels: [channel], wait_ms: 5_000 })
     });
     if (res.status === 200) {
-      const job = await res.json();
-      let result;
-      try {
-        result = await forwardToLocal(job);
-      } catch (err) {
-        result = {
-          status: 502,
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ error: String(err?.message || err) })
-        };
-      }
-      await submitReplyWithRetry(job.req_id, result);
+      await dispatchAndReply(await res.json());
     }
   } catch {
     // Main poll loops will also pick it up
@@ -436,19 +401,7 @@ async function pollLoop(workerId) {
       }
 
       backoffMs = 500;
-      const job = await res.json();
-      let result;
-      try {
-        result = await forwardToLocal(job);
-      } catch (err) {
-        result = {
-          status: 502,
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ error: String(err?.message || err) })
-        };
-      }
-
-      await submitReplyWithRetry(job.req_id, result);
+      await dispatchAndReply(await res.json());
     } catch (err) {
       console.error(`[poller-${workerId}] loop error: ${formatError(err)}`);
       await new Promise((r) => setTimeout(r, backoffMs));

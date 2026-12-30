@@ -124,7 +124,7 @@ if ($needDeploy) {
         throw "deploy-cloudflare.ps1 failed with exit code $LASTEXITCODE"
     }
     Save-LastBuiltCommit -Commit $currentCommit
-    # deploy-cloudflare.ps1 already prompts to launch AllInCodeTray.exe and holds the window open
+    # deploy-cloudflare.ps1 already auto-launches AllInCodeTray.exe
     exit 0
 }
 

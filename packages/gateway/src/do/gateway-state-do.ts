@@ -249,7 +249,6 @@ export class GatewayStateDO implements DurableObject {
 
     // 0b. Outbound HTTPS-443 Long-Poll Node Bridge
     if (url.pathname === "/node-poll/next" && request.method.toUpperCase() === "POST") {
-      setActivePollBroker(this.pollBroker);
       let body: { channels?: string[]; wait_ms?: number } = {};
       try {
         body = (await request.json()) as { channels?: string[]; wait_ms?: number };
@@ -272,7 +271,6 @@ export class GatewayStateDO implements DurableObject {
     }
 
     if (url.pathname === "/node-poll/reply" && request.method.toUpperCase() === "POST") {
-      setActivePollBroker(this.pollBroker);
       let body: { req_id?: string; status?: number; headers?: Record<string, string>; body?: string } = {};
       try {
         const rawBytes = new Uint8Array(await request.arrayBuffer());

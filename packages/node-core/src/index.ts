@@ -12,6 +12,7 @@ import {
   createNodeCoreContext,
   createNodeCoreServer
 } from "./server.js";
+import { JobManager } from "./tools/jobs.js";
 
 export { NODE_CORE_VERSION, createNodeCoreContext, createNodeCoreServer };
 export { resolveWorkspaceRoot, resolveJailedPath, toWorkspaceRelativePosix } from "./security/workspace.js";
@@ -61,8 +62,6 @@ function isMainModule(): boolean {
   }
   return pathToFileURL(path.resolve(entry)).href === import.meta.url;
 }
-
-import { JobManager } from "./tools/jobs.js";
 
 async function startStdioServer(): Promise<void> {
   const ctx = createNodeCoreContext();
