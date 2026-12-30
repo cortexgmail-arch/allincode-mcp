@@ -312,7 +312,7 @@ namespace AllInCodeTray
         private const string RunRegistryPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunValueName = "AllInCodeMCPTray";
 
-        private readonly TrayConfig _cfg;
+        private TrayConfig _cfg;
         private KillOnCloseJob _job;
         private readonly List<ManagedService> _services = new List<ManagedService>();
         private readonly NotifyIcon _notifyIcon;
@@ -881,6 +881,7 @@ namespace AllInCodeTray
 
         private void OnOpenAdmin(object sender, EventArgs e)
         {
+            _cfg = TrayConfig.Load(_cfg.RepoRoot);
             string url = !string.IsNullOrWhiteSpace(_cfg.AdminUrl)
                 ? _cfg.AdminUrl
                 : _cfg.GatewayUrl;
@@ -903,9 +904,10 @@ namespace AllInCodeTray
 
         private void OnRestartAll(object sender, EventArgs e)
         {
+            _cfg = TrayConfig.Load(_cfg.RepoRoot);
             StartAllServices();
             UpdateStatusUi();
-            _notifyIcon.ShowBalloonTip(2500, "AllInCode MCP", "Restarted all local services.", ToolTipIcon.Info);
+            _notifyIcon.ShowBalloonTip(2500, "AllInCode MCP", "Reloaded config and restarted all local services.", ToolTipIcon.Info);
         }
 
         private void OnOpenLogs(object sender, EventArgs e)
