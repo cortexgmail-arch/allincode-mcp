@@ -18,8 +18,8 @@ const DEDICATED_BRIDGE_TOKEN = (process.env.NODE_BRIDGE_TOKEN || "").trim();
 const LEGACY_CLIENT_TOKEN = (process.env.MCP_CLIENT_TOKEN || "").trim();
 const BRIDGE_TOKEN = DEDICATED_BRIDGE_TOKEN || LEGACY_CLIENT_TOKEN;
 const LOCAL_PROXY_AUTH_TOKEN = (process.env.LOCAL_PROXY_AUTH_TOKEN || "").trim();
-const POLL_WORKERS = Number.parseInt(process.env.POLL_WORKERS || "4", 10) || 4;
-const WAIT_MS = Number.parseInt(process.env.POLL_WAIT_MS || "8000", 10) || 8000;
+const POLL_WORKERS = Number.parseInt(process.env.POLL_WORKERS || "6", 10) || 6;
+const WAIT_MS = Number.parseInt(process.env.POLL_WAIT_MS || "5000", 10) || 5000;
 const LOCAL_TIMEOUT_MS = Number.parseInt(process.env.POLL_LOCAL_TIMEOUT_MS || "12000", 10) || 12000;
 const REPLY_TIMEOUT_MS = 12_000;
 const READINESS_INTERVAL_MS = 3_000;
@@ -89,6 +89,25 @@ const lastReadinessNote = new Map();
 const sessionCache = new Map(); // channel -> Mcp-Session-Id | STATELESS_SESSION
 const sessionInitInFlight = new Map(); // channel -> Promise<string | null>
 
+async function sendLocalInitializedNotification(channel, targetUrl, sid, timeoutMs = 4_000) {
+  await fetch(targetUrl, {
+    method: "POST",
+    signal: AbortSignal.timeout(timeoutMs),
+    headers: {
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+      "mcp-protocol-version": "2025-11-25",
+      "mcp-session-id": sid,
+      ...buildLocalAuthHeaders(channel)
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      method: "notifications/initialized",
+      params: {}
+    })
+  }).catch(() => {});
+}
+
 async function sendLocalInitialize(channel, targetUrl, timeoutMs, idPrefix) {
   const resp = await fetch(targetUrl, {
     method: "POST",
@@ -120,22 +139,7 @@ async function sendLocalInitialize(channel, targetUrl, timeoutMs, idPrefix) {
   if (sid) {
     sessionCache.set(channel, sid);
     // Send notifications/initialized (required by strict Streamable HTTP servers like Serena)
-    await fetch(targetUrl, {
-      method: "POST",
-      signal: AbortSignal.timeout(Math.min(timeoutMs, 5_000)),
-      headers: {
-        "content-type": "application/json",
-        accept: "application/json, text/event-stream",
-        "mcp-protocol-version": "2025-11-25",
-        "mcp-session-id": sid,
-        ...buildLocalAuthHeaders(channel)
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        method: "notifications/initialized",
-        params: {}
-      })
-    }).catch(() => {});
+    await sendLocalInitializedNotification(channel, targetUrl, sid, Math.min(timeoutMs, 5_000));
     return { ok: true, status: resp.status, sid };
   }
 
@@ -244,6 +248,10 @@ async function forwardToLocal(job) {
   if (newSid) {
     outHeaders["mcp-session-id"] = newSid;
     sessionCache.set(job.channel, newSid);
+    // Gateway skips notifications/initialized on poll:// channels; complete handshake locally for strict servers (Serena)
+    if (isInitialize && resp.ok) {
+      await sendLocalInitializedNotification(job.channel, targetUrl, newSid);
+    }
   }
   return { status: resp.status, headers: outHeaders, body: respText };
 }
@@ -338,7 +346,10 @@ function ensurePollersStarted() {
     `[allincode-poll-bridge] starting ${POLL_WORKERS} HTTPS-443 pollers -> ${GATEWAY_BASE}`
   );
   for (let i = 1; i <= POLL_WORKERS; i++) {
-    pollLoop(i);
+    // Stagger pollers so proxy/VPN idle timeouts never stall all pollers in lockstep
+    setTimeout(() => {
+      void pollLoop(i);
+    }, (i - 1) * 600);
   }
 }
 
@@ -370,7 +381,7 @@ async function readinessLoop() {
 }
 
 async function pollLoop(workerId) {
-  let backoffMs = 500;
+  let backoffMs = 250;
   while (true) {
     const activeChannels = Array.from(readyChannels);
     if (activeChannels.length === 0) {
@@ -380,7 +391,7 @@ async function pollLoop(workerId) {
     try {
       const res = await fetch(`${GATEWAY_BASE}/node-poll/next`, {
         method: "POST",
-        signal: AbortSignal.timeout(WAIT_MS + 10_000),
+        signal: AbortSignal.timeout(WAIT_MS + 5_000),
         headers: {
           authorization: `Bearer ${BRIDGE_TOKEN}`,
           "content-type": "application/json"
@@ -389,23 +400,23 @@ async function pollLoop(workerId) {
       });
 
       if (res.status === 204) {
-        backoffMs = 500;
+        backoffMs = 250;
         continue;
       }
 
       if (!res.ok) {
         console.error(`[poller-${workerId}] /node-poll/next HTTP ${res.status}`);
         await new Promise((r) => setTimeout(r, backoffMs));
-        backoffMs = Math.min(backoffMs * 2, 8000);
+        backoffMs = Math.min(backoffMs * 2, 1500);
         continue;
       }
 
-      backoffMs = 500;
+      backoffMs = 250;
       await dispatchAndReply(await res.json());
     } catch (err) {
       console.error(`[poller-${workerId}] loop error: ${formatError(err)}`);
       await new Promise((r) => setTimeout(r, backoffMs));
-      backoffMs = Math.min(backoffMs * 2, 8000);
+      backoffMs = Math.min(backoffMs * 2, 1500);
     }
   }
 }
