@@ -40,6 +40,12 @@ cd "$GATEWAY_DIR"
 if [[ "$USE_BROWSER_LOGIN" == true ]]; then
   npx wrangler login
 elif [[ -z "${CLOUDFLARE_API_TOKEN:-}" ]]; then
+  echo ""
+  echo "How to get your Cloudflare API Token & Account ID (takes ~30 seconds):"
+  echo "  1. Open: https://dash.cloudflare.com/profile/api-tokens"
+  echo "  2. Click \"+ Create token\" -> choose the \"Edit Cloudflare Workers\" template"
+  echo "  3. Copy the generated API Token and your Account ID (from Workers & Pages sidebar or dashboard URL)"
+  echo ""
   read -r -s -p "Paste CLOUDFLARE_API_TOKEN (or press Enter for browser OAuth login): " TOKEN_INPUT
   echo ""
   if [[ -z "$TOKEN_INPUT" ]]; then

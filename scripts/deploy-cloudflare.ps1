@@ -75,7 +75,11 @@ try {
         npx wrangler login
         if ($LASTEXITCODE -ne 0) { throw 'wrangler login failed.' }
     } elseif ([string]::IsNullOrWhiteSpace($env:CLOUDFLARE_API_TOKEN)) {
-        Write-Host 'No CLOUDFLARE_API_TOKEN set. Press Enter for browser OAuth login, or paste an API token:'
+        Write-Host "`nHow to get your Cloudflare API Token & Account ID (takes ~30 seconds):"
+        Write-Host '  1. Open: https://dash.cloudflare.com/profile/api-tokens'
+        Write-Host '  2. Click "+ Create token" -> choose the "Edit Cloudflare Workers" template'
+        Write-Host '  3. Copy the generated API Token and your Account ID (from Workers & Pages sidebar or dashboard URL)'
+        Write-Host "`nPress Enter for browser OAuth login, or paste your API token below (input is masked):"
         $secToken = Read-Host 'CLOUDFLARE_API_TOKEN' -AsSecureString
         $plainToken = ConvertFrom-SecureStringPlain -Sec $secToken
         if ([string]::IsNullOrWhiteSpace($plainToken)) {
@@ -94,16 +98,29 @@ try {
     $secretPath = New-RandomHex -Bytes 16
     $adminPassword = New-RandomBase64Url -Bytes 24
 
+    $wranglerJs = Join-Path $RepoRoot 'node_modules\wrangler\bin\wrangler.js'
+    if (-not (Test-Path -LiteralPath $wranglerJs)) {
+        throw "Wrangler not found at '$wranglerJs'. Run 'npm install' in the repo root first."
+    }
+
     Write-Host "`n[1/2] Deploying Worker & GatewayStateDO SQLite migrations..."
-    $deployOut = npx wrangler deploy 2>&1
-    if ($LASTEXITCODE -ne 0) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $deployOut = & node.exe $wranglerJs deploy 2>&1
+        $deployExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($deployExit -ne 0) {
         $deployOut | ForEach-Object { Write-Host $_ }
         throw 'wrangler deploy failed.'
     }
     $workerUrl = ''
     foreach ($line in @($deployOut)) {
-        Write-Host "  $line"
-        if ([string]$line -match '(https://[a-zA-Z0-9.-]+\.workers\.dev)') {
+        $lineStr = [string]$line
+        Write-Host "  $lineStr"
+        if ($lineStr -match '(https://[a-zA-Z0-9.-]+\.workers\.dev)') {
             $workerUrl = $Matches[1]
         }
     }
@@ -117,8 +134,18 @@ try {
         ADMIN_PASSWORD    = $adminPassword
     }
     foreach ($key in $secrets.Keys) {
-        $secrets[$key] | npx wrangler secret put $key | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "Failed to upload secret '$key'." }
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $secOut = $secrets[$key] | & node.exe $wranglerJs secret put $key 2>&1
+            $secExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($secExit -ne 0) {
+            $secOut | ForEach-Object { Write-Host $_ }
+            throw "Failed to upload secret '$key'."
+        }
         Write-Host "  [OK] Secret uploaded: $key"
     }
 
