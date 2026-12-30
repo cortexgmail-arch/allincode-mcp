@@ -751,6 +751,7 @@ function Ensure-DockerRuntime {
     if ($rebootRequired) {
         Write-Host '  [ACTION REQUIRED] WSL2 and Docker Desktop are installed, but Windows requires ONE reboot to activate the WSL2 kernel.' -ForegroundColor Yellow
         Write-Host "  After rebooting, open Docker Desktop (or run '.\scripts\install.ps1 -WithDocker') and restart AllInCodeTray.exe so node_status reports docker: true." -ForegroundColor Yellow
+        Write-Host '  Tip: If WSL2/Hyper-V causes freezes on your PC, roll back in Admin PowerShell: dism.exe /online /disable-feature /featurename:VirtualMachinePlatform /norestart' -ForegroundColor DarkGray
         return
     }
 

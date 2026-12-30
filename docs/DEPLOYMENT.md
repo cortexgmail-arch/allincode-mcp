@@ -107,7 +107,7 @@ Open `https://<worker>.<subdomain>.workers.dev/<ADMIN_SECRET_PATH>/admin` and si
    - Keep **`git_push`** unchecked (`enabled=false`, **Lock from AI** checked) unless you explicitly intend to push from the Host Supervisor.
    - Check **Lock from AI** (`ai_locked`) on any tool you want to prevent AI sessions from toggling during `session_init`.
 3. **Tab 3 — Settings & Security:**
-   - Confirm Kill Switch is off, review `default_runtime` (`docker` with automatic `native` fallback when Docker is absent; on Windows, `scripts/install.ps1` auto-checks/installs/starts Docker Desktop unless `-SkipDocker` is passed) and host ceilings (`MAX_CPU`, `MAX_RAM`, `MAX_DISK`, `15%` RAM safety margin).
+   - Confirm Kill Switch is off, review `default_runtime` (`docker` with automatic `native` fallback when Docker is absent; on Windows, `scripts/install.ps1` safely detects existing Docker without modifying Hyper-V/WSL2 by default — pass `-WithDocker` to opt into pre-flight checked WSL2 + Docker Desktop setup) and host ceilings (`MAX_CPU`, `MAX_RAM`, `MAX_DISK`, `15%` RAM safety margin).
    - Export a metadata-only backup (`Export Metadata` never contains `encrypted_auth_json`).
 
 ---
@@ -119,3 +119,22 @@ Configure any Streamable HTTP MCP client with:
 - **Header:** `Authorization: Bearer <MCP_CLIENT_TOKEN>`
 
 *(Optional Docker isolated project container image: `docker build -f docker/Dockerfile.devnode -t allincode-devnode:latest .`.)*
+
+---
+
+## 6. Windows Troubleshooting: WSL2 / Hyper-V Freeze or Unexpected Reboot (Kernel-Power 41)
+
+On some Windows PCs (older BIOS/chipset drivers, or third-party antivirus software with Hardware Virtualization enabled), activating Windows `VirtualMachinePlatform` / WSL2 can cause hard freezes or spontaneous Kernel-Power `Event ID 41` reboots. That is why `scripts/install.ps1` leaves WSL2/Hyper-V untouched by default (using `native` host runtime safely) unless `-WithDocker` is explicitly passed.
+
+If you enabled WSL2/Docker and experience freezes or unexpected reboots:
+
+1. **Inspect the last reboot reasons in PowerShell:**
+   ```powershell
+   Get-WinEvent -FilterHashtable @{LogName='System'; Id=41,1001,1074} -MaxEvents 5 | Format-Table TimeCreated, Id, Message -Wrap
+   ```
+2. **Cleanly roll back WSL2 & Hyper-V (`VirtualMachinePlatform`) in Administrator PowerShell**, then reboot once:
+   ```powershell
+   dism.exe /online /disable-feature /featurename:VirtualMachinePlatform /norestart
+   dism.exe /online /disable-feature /featurename:Microsoft-Windows-Subsystem-Linux /norestart
+   ```
+3. Continue running AllInCode on the stable native Windows runtime with `.\Start-AllInCode.bat` (or `.\Start-AllInCode.bat -SkipDocker`).

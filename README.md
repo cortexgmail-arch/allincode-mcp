@@ -57,7 +57,7 @@ Local / VPS Node (127.0.0.1:8788, never 0.0.0.0)
    cd allincode-mcp
    ```
 2. **Run the one-click launcher:**
-   - **Windows:** Double-click **`Start-AllInCode.bat`** in the repository root folder. It runs the full setup in one window: installs tools, checks/installs/starts Docker Desktop for optional Linux containers (non-blocking — falls back to native if a reboot is needed), builds `AllInCodeTray.exe` right in the repo root, deploys your Cloudflare Worker (reusing any saved Wrangler session or opening browser OAuth automatically with retries), lets you set your own **Admin Password** on first setup, auto-fills `configs/tray.local.json`, and launches **`AllInCodeTray.exe`** automatically. Re-running `Start-AllInCode.bat` after a `git pull` automatically detects the new commit, stops any running Tray, rebuilds, redeploys (preserving your secrets — with zero Enter prompts), and relaunches.
+   - **Windows:** Double-click **`Start-AllInCode.bat`** in the repository root folder. It runs the full setup in one window: installs tools, safely detects any existing Docker Engine (native runtime is active by default — pass `-WithDocker` to opt into pre-flight checked WSL2 + Docker Desktop auto-install without risking Hyper-V/driver freezes), builds `AllInCodeTray.exe` right in the repo root, deploys your Cloudflare Worker (reusing any saved Wrangler session or opening browser OAuth automatically with retries), lets you set your own **Admin Password** on first setup, auto-fills `configs/tray.local.json`, and launches **`AllInCodeTray.exe`** automatically. Re-running `Start-AllInCode.bat` after a `git pull` automatically detects the new commit, stops any running Tray, rebuilds, redeploys (preserving your secrets — with zero Enter prompts), and relaunches.
    - **Linux / macOS:** Run `./start.sh` (also auto-detects new commits after `git pull`).
 3. **Connect your AI Client:** On first launch, all 3 local connectors (**Local Node**, **Local CBM**, **Local Serena**) auto-register and auto-probe automatically. Right-click the blue **AI** tray icon → **Open Admin UI**, sign in with the **Admin Password** you created, and copy your **MCP Endpoint URL** and **OAuth Client ID / Client Secret** (or `MCP_CLIENT_TOKEN`) into Gemini, Claude, or your MCP client.
 
@@ -66,12 +66,14 @@ Local / VPS Node (127.0.0.1:8788, never 0.0.0.0)
 ### Manual Step-by-Step (Power Users)
 
 #### 1. Local Install
-Installs npm dependencies, builds in dependency order (`shared → node-core → gateway`), downloads & SHA-256 verifies all companion binaries (`cloudflared`, `mcp-proxy`, `codebase-memory-mcp`, `ast-grep`, `rg`, `uv`), installs Serena LSP by default, checks/installs/starts Docker Desktop on Windows for isolated Linux containers (non-blocking if UAC or a first-time reboot is needed), and generates a random `LOCAL_PROXY_AUTH_TOKEN` for `configs/mcp-proxy.local.json`. On Windows, this step also compiles `AllInCodeTray.exe` right into the **repository root** plus a Desktop shortcut (`AllInCode MCP Tray.lnk` — gitignored):
+Installs npm dependencies, builds in dependency order (`shared → node-core → gateway`), downloads & SHA-256 verifies all companion binaries (`cloudflared`, `mcp-proxy`, `codebase-memory-mcp`, `ast-grep`, `rg`, `uv`), installs Serena LSP by default, safely detects an existing Docker Engine on Windows without touching Hyper-V/WSL2 unless `-WithDocker` is explicitly passed (with pending-reboot, BIOS VT-x/AMD-V, antivirus conflict, and `.wslconfig` memory-cap guards), and generates a random `LOCAL_PROXY_AUTH_TOKEN` for `configs/mcp-proxy.local.json`. On Windows, this step also compiles `AllInCodeTray.exe` right into the **repository root** plus a Desktop shortcut (`AllInCode MCP Tray.lnk` — gitignored):
 
 **Windows (PowerShell 5.1):**
 ```powershell
 .\scripts\install.ps1
-# Optional: skip Serena LSP or Docker auto-setup
+# Optional: opt-in WSL2 + Docker Desktop auto-install (with pre-flight safety guards)
+# .\scripts\install.ps1 -WithDocker
+# Optional: skip Serena LSP or all Docker checks
 # .\scripts\install.ps1 -SkipSerena -SkipDocker
 ```
 **Linux / macOS (Bash):**
