@@ -8,7 +8,72 @@ export const OAUTH_CLIENT_SECRET_HASH_KEY = "oauth_client_secret_hash";
 export const OAUTH_CLIENT_SECRET_HINT_KEY = "oauth_client_secret_hint";
 export const OAUTH_CLIENT_SECRET_ENC_KEY = "oauth_client_secret_enc";
 export const OAUTH_TOKEN_EPOCH_KEY = "oauth_token_epoch";
+export const OAUTH_PENDING_CODES_KEY = "oauth_pending_codes";
 export const ALLOW_QUERY_TOKEN_KEY = "allow_query_token";
+
+function savePendingAuthCode(
+  store: GatewayStore,
+  authCodes: Map<string, OAuthAuthCodeRecord>,
+  rec: OAuthAuthCodeRecord
+): void {
+  const now = store.now();
+  let list: OAuthAuthCodeRecord[] = [];
+  const raw = store.getSetting(OAUTH_PENDING_CODES_KEY);
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        list = parsed.filter(
+          (item): item is OAuthAuthCodeRecord =>
+            Boolean(item && typeof item.code === "string" && typeof item.expiresAt === "number" && item.expiresAt > now)
+        );
+      }
+    } catch {
+      list = [];
+    }
+  }
+  list.push(rec);
+  if (list.length > 10) {
+    list = list.slice(list.length - 10);
+  }
+  store.setSetting(OAUTH_PENDING_CODES_KEY, JSON.stringify(list));
+  authCodes.set(rec.code, rec);
+}
+
+function consumePendingAuthCode(
+  store: GatewayStore,
+  authCodes: Map<string, OAuthAuthCodeRecord>,
+  code: string
+): OAuthAuthCodeRecord | null {
+  const now = store.now();
+  const memRec = authCodes.get(code) ?? null;
+  authCodes.delete(code);
+
+  let found: OAuthAuthCodeRecord | null = null;
+  const raw = store.getSetting(OAUTH_PENDING_CODES_KEY);
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        const remaining: OAuthAuthCodeRecord[] = [];
+        for (const item of parsed) {
+          if (!item || typeof item.code !== "string" || typeof item.expiresAt !== "number") continue;
+          if (item.code === code && !found) {
+            found = item as OAuthAuthCodeRecord;
+            continue;
+          }
+          if (item.expiresAt > now) {
+            remaining.push(item as OAuthAuthCodeRecord);
+          }
+        }
+        store.setSetting(OAUTH_PENDING_CODES_KEY, JSON.stringify(remaining));
+      }
+    } catch {
+      // ignore corrupted list
+    }
+  }
+  return found ?? memRec;
+}
 
 const AUTH_CODE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const ACCESS_TOKEN_TTL_SEC = 3600; // 1 hour
@@ -351,7 +416,24 @@ function renderAuthorizeHtml(params: {
   });
 }
 
-function oauthError(code: string, description: string, status = 400): Response {
+function oauthError(
+  code: string,
+  description: string,
+  status = 400,
+  store?: GatewayStore,
+  stage?: string
+): Response {
+  if (store && stage) {
+    store.appendAuditLog({
+      connector: "oauth",
+      tool: `${stage}:${code}:${description.slice(0, 60)}`,
+      request_id: null,
+      duration_ms: 0,
+      status: "error",
+      bytes_in: 0,
+      bytes_out: 0
+    });
+  }
   return jsonResponse(
     { error: code, error_description: description },
     { status, headers: { "Cache-Control": "no-store" } }
@@ -481,14 +563,14 @@ export async function handleOAuthRequest(
         });
       }
 
-      // Prune expired codes
+      // Prune expired in-memory codes & persist code in DO SQLite (survives hibernation)
       const now = store.now();
       for (const [k, rec] of authCodes.entries()) {
         if (rec.expiresAt <= now) authCodes.delete(k);
       }
 
       const code = `aicc_${randomBase64Url(24)}`;
-      authCodes.set(code, {
+      savePendingAuthCode(store, authCodes, {
         code,
         clientId,
         redirectUri,
@@ -502,6 +584,16 @@ export async function handleOAuthRequest(
       dest.searchParams.set("code", code);
       if (state) dest.searchParams.set("state", state);
 
+      store.appendAuditLog({
+        connector: "oauth",
+        tool: "oauth_authorize_issued",
+        request_id: null,
+        duration_ms: 0,
+        status: "ok",
+        bytes_in: 0,
+        bytes_out: 0
+      });
+
       return new Response(null, {
         status: 302,
         headers: {
@@ -512,19 +604,19 @@ export async function handleOAuthRequest(
       });
     }
 
-    return oauthError("invalid_request", "Method not allowed.", 405);
+    return oauthError("invalid_request", "Method not allowed.", 405, store, "oauth_authorize");
   }
 
   // 4. Token Endpoint (POST application/x-www-form-urlencoded or JSON)
   if (url.pathname === "/oauth/token") {
     if (method !== "POST") {
-      return oauthError("invalid_request", "Method not allowed.", 405);
+      return oauthError("invalid_request", "Method not allowed.", 405, store, "oauth_token");
     }
 
     const activeClientId = store.getSetting(OAUTH_CLIENT_ID_KEY);
     const activeSecretHash = store.getSetting(OAUTH_CLIENT_SECRET_HASH_KEY);
     if (!activeClientId || !activeSecretHash) {
-      return oauthError("invalid_client", "OAuth 2.1 credentials are not configured.", 401);
+      return oauthError("invalid_client", "OAuth 2.1 credentials are not configured.", 401, store, "oauth_token");
     }
 
     const params = new URLSearchParams();
@@ -536,7 +628,7 @@ export async function handleOAuthRequest(
           if (typeof v === "string") params.set(k, v);
         }
       } catch {
-        return oauthError("invalid_request", "Malformed JSON body.");
+        return oauthError("invalid_request", "Malformed JSON body.", 400, store, "oauth_token");
       }
     } else {
       const raw = await request.text();
@@ -559,16 +651,16 @@ export async function handleOAuthRequest(
           clientSecret = decodeURIComponent(decoded.slice(colon + 1));
         }
       } catch {
-        return oauthError("invalid_client", "Malformed Basic Authorization header.", 401);
+        return oauthError("invalid_client", "Malformed Basic Authorization header.", 401, store, "oauth_token");
       }
     }
 
     if (clientId !== activeClientId) {
-      return oauthError("invalid_client", "Client authentication failed.", 401);
+      return oauthError("invalid_client", "Client ID mismatch.", 401, store, "oauth_token");
     }
     const candidateSecretHash = toHex(await sha256Bytes(clientSecret));
     if (!(await constantTimeEqualStr(candidateSecretHash, activeSecretHash))) {
-      return oauthError("invalid_client", "Client authentication failed.", 401);
+      return oauthError("invalid_client", "Client secret mismatch.", 401, store, "oauth_token");
     }
 
     const grantType = params.get("grant_type") ?? "";
@@ -580,21 +672,20 @@ export async function handleOAuthRequest(
       const redirectUri = params.get("redirect_uri") ?? "";
       const codeVerifier = params.get("code_verifier") ?? "";
 
-      const rec = authCodes.get(code);
-      authCodes.delete(code); // single-use
+      const rec = consumePendingAuthCode(store, authCodes, code);
       if (!rec || rec.expiresAt <= store.now() || rec.clientId !== activeClientId) {
-        return oauthError("invalid_grant", "Authorization code is invalid or expired.");
+        return oauthError("invalid_grant", "Authorization code is invalid or expired.", 400, store, "oauth_token");
       }
       if (redirectUri && redirectUri !== rec.redirectUri) {
-        return oauthError("invalid_grant", "redirect_uri mismatch.");
+        return oauthError("invalid_grant", "redirect_uri mismatch.", 400, store, "oauth_token");
       }
       if (rec.codeChallenge) {
         if (!codeVerifier) {
-          return oauthError("invalid_grant", "PKCE code_verifier is required.");
+          return oauthError("invalid_grant", "PKCE code_verifier is required.", 400, store, "oauth_token");
         }
         const computed = bytesToBase64Url(await sha256Bytes(codeVerifier));
         if (!(await constantTimeEqualStr(computed, rec.codeChallenge))) {
-          return oauthError("invalid_grant", "PKCE code_verifier mismatch.");
+          return oauthError("invalid_grant", "PKCE code_verifier mismatch.", 400, store, "oauth_token");
         }
       }
 
@@ -611,6 +702,16 @@ export async function handleOAuthRequest(
         ep: epoch,
         exp: nowSec + REFRESH_TOKEN_TTL_SEC,
         scp: rec.scope
+      });
+
+      store.appendAuditLog({
+        connector: "oauth",
+        tool: "oauth_token_issued",
+        request_id: null,
+        duration_ms: 0,
+        status: "ok",
+        bytes_in: 0,
+        bytes_out: 0
       });
 
       return jsonResponse(
