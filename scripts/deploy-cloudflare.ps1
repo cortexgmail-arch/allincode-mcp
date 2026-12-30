@@ -347,7 +347,11 @@ try {
         } finally {
             $ErrorActionPreference = $prevEap
         }
-        if ($listExit -eq 0 -and -not [string]::IsNullOrWhiteSpace($listRaw)) {
+        if ($listExit -ne 0) {
+            Write-Warning 'Could not query existing Worker secrets via `wrangler secret list` (transient network/API error).'
+            throw 'Aborting secret upload to protect existing secrets. Please re-run when Cloudflare API is reachable (or pass -RotateSecrets to intentionally rotate all secrets).'
+        }
+        if (-not [string]::IsNullOrWhiteSpace($listRaw)) {
             try {
                 $parsed = $listRaw | ConvertFrom-Json
                 foreach ($item in @($parsed)) {

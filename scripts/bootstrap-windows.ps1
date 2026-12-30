@@ -129,7 +129,12 @@ if ($needDeploy) {
 }
 
 Save-LastBuiltCommit -Commit $currentCommit
-# Already installed and deployed: launch AllInCodeTray.exe directly
-Write-Host "`nAllInCode MCP is already up to date. Launching AllInCodeTray.exe..."
-Start-Process -FilePath $TrayExe -WorkingDirectory $RepoRoot
+# Already installed and deployed: avoid duplicate tray popup if already running
+$existingTray = Get-Process -Name 'AllInCodeTray' -ErrorAction SilentlyContinue
+if ($existingTray) {
+    Write-Host "`nAllInCode MCP is already up to date and running in your system tray."
+} else {
+    Write-Host "`nAllInCode MCP is already up to date. Launching AllInCodeTray.exe..."
+    Start-Process -FilePath $TrayExe -WorkingDirectory $RepoRoot
+}
 exit 0
