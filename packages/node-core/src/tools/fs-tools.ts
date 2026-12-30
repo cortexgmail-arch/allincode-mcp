@@ -196,11 +196,22 @@ export function listFsTree(
   };
 }
 
+function assertNotSecretConfigFile(fullPath: string, displayPath: string): void {
+  const base = path.basename(fullPath).toLowerCase();
+  if (base.endsWith(".local.json")) {
+    throw new GatewayError(
+      ERROR_CODES.INVALID_PARAMS,
+      `Access to local secret config '${displayPath}' (*.local.json) is blocked for security.`
+    );
+  }
+}
+
 export function readFileSafe(
   workspaceRoot: string,
   input: { path: string; start_line?: number; end_line?: number }
 ): FsReadResult {
   const fullPath = resolveJailedPath(workspaceRoot, input.path, { allowRoot: false });
+  assertNotSecretConfigFile(fullPath, input.path);
   if (!fs.existsSync(fullPath)) {
     throw new GatewayError(ERROR_CODES.INVALID_PARAMS, `File not found: '${input.path}'.`);
   }
@@ -270,6 +281,7 @@ export function editFileSafe(
   }
 
   const fullPath = resolveJailedPath(workspaceRoot, input.path, { allowRoot: false });
+  assertNotSecretConfigFile(fullPath, input.path);
   const relPath = toWorkspaceRelativePosix(workspaceRoot, fullPath);
 
   const scopeKey = `fs_edit_safe:${input.request_id}`;

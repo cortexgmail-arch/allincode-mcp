@@ -405,5 +405,25 @@ describe("node-core tools", () => {
     if (searchRes.mode === "text") {
       expect(searchRes.matches).toEqual([]);
     }
+
+    // Direct fs_read and fs_edit_safe must also block *.local.json secret configs
+    expectGatewayError(
+      () => readFileSafe(tmpRoot, { path: "configs/tray.local.json" }),
+      ERROR_CODES.INVALID_PARAMS
+    );
+    expectGatewayError(
+      () =>
+        editFileSafe(
+          tmpRoot,
+          {
+            path: "configs/tray.local.json",
+            mode: "write",
+            content: "{}",
+            request_id: "deny-local-json-1"
+          },
+          new Map()
+        ),
+      ERROR_CODES.INVALID_PARAMS
+    );
   }, 15_000);
 });

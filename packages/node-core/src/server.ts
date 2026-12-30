@@ -191,7 +191,7 @@ export function createNodeCoreServer(
     {
       title: "Read File",
       description:
-        "Read a UTF-8 text file inside WORKSPACE_ROOT with optional 1-indexed line range, returning content, full-file SHA-256, total_lines, and size_bytes.",
+        "Read a UTF-8 text file inside WORKSPACE_ROOT with optional 1-indexed line range, returning content, full-file SHA-256, total_lines, and size_bytes. Blocks *.local.json secret config files.",
       inputSchema: {
         path: z.string().min(1).max(512),
         start_line: z.number().int().min(1).optional(),
