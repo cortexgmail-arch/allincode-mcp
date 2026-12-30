@@ -1,0 +1,22 @@
+{
+  "name": "allincode-mcp-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "typecheck": "npm run typecheck -w @allincode/shared && npm run typecheck -w @allincode/node-core && npm run typecheck -w @allincode/gateway",
+    "test": "vitest run",
+    "build": "npm run build -w @allincode/shared && npm run build -w @allincode/node-core && npm run build -w @allincode/gateway"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.0"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "workerd@1.20261217.1": true
+  }
+}

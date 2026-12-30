@@ -1,0 +1,23 @@
+# Copy to .dev.vars for local `wrangler dev` (NEVER commit .dev.vars)
+# Generate a 32-byte base64 key with:
+#   node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"
+MASTER_KEY=REPLACE_WITH_BASE64_32_BYTE_KEY
+
+# Optional previous MASTER_KEY during zero-downtime key rotation
+PREVIOUS_MASTER_KEY=
+
+# Bearer token required in Authorization: Bearer <token> for MCP requests
+MCP_CLIENT_TOKEN=REPLACE_WITH_RANDOM_BEARER_TOKEN
+
+# Non-guessable secret path segment for /<ADMIN_SECRET_PATH>/admin, /api/*, and /mcp alias
+ADMIN_SECRET_PATH=REPLACE_WITH_RANDOM_PATH_SEGMENT
+
+# Admin UI login password (used when CF_ACCESS_ENABLED is not "true")
+ADMIN_PASSWORD=REPLACE_WITH_STRONG_ADMIN_PASSWORD
+
+# Set to "true" ONLY behind Cloudflare Access in production
+CF_ACCESS_ENABLED=false
+
+# DEV ONLY: allow http://127.0.0.1:* tunnel_node probes for local Phase 2 testing.
+# NEVER enable in wrangler.toml or production deployments.
+ALLOW_LOOPBACK_DEV=false

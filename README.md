@@ -1,0 +1,113 @@
+# AllInCode Modular MCP Gateway & Local Coding Node
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cortexgmail-arch/allincode-mcp)
+
+A fast, secure, model-agnostic **Hub-and-Spoke MCP Gateway** running on **Cloudflare Workers + Durable Objects (SQLite)** paired with a zero-open-port **Local/VPS Coding Node** (`node-core-mcp`, `codebase-memory-mcp`, `ripgrep`, `ast-grep`, and optional `Serena` LSP).
+
+- **Remote AI client is the sole brain** — no redundant local LLM loop, no OAuth scraping, no ban risk.
+- **Zero open inbound ports** — local PC or VPS connects outbound via `cloudflared` (HTTP/2 tuned) + Zero Trust Service Tokens.
+- **Zero-redeploy control plane** — AES-GCM-256 encrypted credential vault, namespace prefixing, Default-Deny `read_only` gate, Kill Switch, and a lightweight 3-tab `/admin` UI.
+- **Built for unreliable networks** — safe jittered retries, per-connector circuit breaker, DO SQLite offline async queue, resumable byte-offset log streaming, and self-healing watchdogs.
+
+---
+
+## Hub-and-Spoke Architecture
+
+```text
+Remote AI Client (Streamable HTTP + Bearer Auth)
+   │
+   ▼
+Cloudflare Worker Gateway + GatewayStateDO (SQLite, zero KV)
+   ├── Cloud Scratchpad (scratch_write / read / list / delete)
+   ├── Offline Async Queue (queue_status / queue_drain, 24h TTL)
+   ├── Remote Cloud MCP Connectors (GitHub, GitLab, etc. — 24/7 direct from Edge)
+   ├── 3-Tab /admin UI (AES-GCM-256 vault, AI-Lock policies, Kill Switch, audit logs)
+   └── Zero Trust Tunnel (cloudflared --protocol http2 --ha-connections 4)
+          │
+          ▼
+Local / VPS Node (127.0.0.1:8788, never 0.0.0.0)
+   └── tbxark/mcp-proxy
+          ├── node-core-mcp (fs_*, search_code, session_init, job_*, verify_project, git_push)
+          ├── codebase-memory-mcp (CBM code knowledge graph, 16 tools)
+          └── Serena LSP (optional standalone GPL-3.0 external process)
+```
+
+---
+
+## Download Size, Disk Footprint & Install Time
+
+| Component | Download Size | Disk Footprint | Install Time |
+| --- | ---: | ---: | ---: |
+| `git clone` (source & docs) | `< 2 MB` | `< 5 MB` | `< 10 sec` |
+| `npm install` + build (`wrangler`, `vitest`, `zod`, `@modelcontextprotocol/sdk`) | `~80–120 MB` | `~250–350 MB` | `1–3 min` |
+| Native binaries (`cloudflared`, `mcp-proxy`, `codebase-memory-mcp`, `ast-grep`) | `~150–230 MB` | `~450–500 MB` | `1–3 min` |
+| **Total (default stack)** | **`~230–350 MB`** | **`~700 MB – 1 GB`** | **`3–8 min`** |
+
+*(Optional `Serena` LSP adds language-server runtime RAM/disk depending on enabled languages.)*
+
+---
+
+## Quick Start (3 Steps)
+
+### 1. Clone
+```bash
+git clone https://github.com/cortexgmail-arch/allincode-mcp.git
+cd allincode-mcp
+```
+
+### 2. One-Command Local Install
+**Windows (PowerShell 5.1):**
+```powershell
+.\scripts\install.ps1
+# Optional: add Serena LSP
+# .\scripts\install.ps1 -WithSerena
+```
+**Linux / macOS:**
+```bash
+./scripts/install.sh
+# Optional: ./scripts/install.sh --with-serena
+```
+
+### 3. One-Command Cloudflare Deploy
+Supports `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` (env or masked prompt) **or** browser OAuth (`npx wrangler login`). Automatically generates random `MASTER_KEY`, `MCP_CLIENT_TOKEN`, `ADMIN_SECRET_PATH`, and `ADMIN_PASSWORD`, deploys `GatewayStateDO` SQLite (zero KV), and prints your URLs once:
+
+**Windows (PowerShell 5.1):**
+```powershell
+.\scripts\deploy-cloudflare.ps1
+```
+**Linux / macOS:**
+```bash
+./scripts/deploy-cloudflare.sh
+```
+
+See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for Cloudflare Tunnel setup, Zero Trust Service Tokens, key rotation, and Windows/Linux autostart.
+
+---
+
+## 3-Tab `/admin` Control Plane
+
+Self-contained zero-CDN Vanilla HTML/CSS/JS protected by Cloudflare Access or HMAC-SHA256 `HttpOnly; Secure; SameSite=Strict` session cookies, brute-force rate limiting, and session-bound CSRF tokens:
+
+1. **MCP Servers** — Add/edit/delete cloud MCP connectors and tunnel nodes, Bearer or Zero Trust headers (`CF-Access-Client-Id` / `CF-Access-Client-Secret`), inline **Enabled** & **Read-Only** switches, **Test Connection** diagnostics, **Rotate Token**, and live telemetry pills (`CB: CLOSED/HALF_OPEN/OPEN`, `RTT`, failure count).
+2. **Local Tools** — Toggle Default-ON local tools/bundles (`cbm`, `serena`, `playwright`, `python_bundle`, `rust_bundle`, `fs_edit_safe`, `job_run`, `verify_project`, `git_push`), control **Auto-AI-Detect**, and check **Lock from AI (`ai_locked`)** to prevent AI sessions from enabling or disabling specific tools.
+3. **Settings & Security** — Global **Kill Switch**, zero-downtime `MASTER_KEY` **Re-Encrypt All Connectors**, runtime/resource limits (`docker`/`native`, `MAX_CPU`, `MAX_RAM`, `MAX_DISK`, `15%` RAM safety margin), live Audit Log viewer, and secret-free metadata backup export/import.
+
+---
+
+## Unstable, Slow & Flaky Internet Resilience
+
+- **HTTP/2 Redundant Tunnel:** `setup-tunnel-windows.ps1` and `setup-tunnel-linux.sh` default to `--protocol http2 --ha-connections 4 --retries 0` to survive UDP/QUIC throttling and packet loss.
+- **Safe Adaptive Retry with Jitter:** Transient `502`/`503`/`504` and network/timeout errors retry up to 2 times (`~250 ms` → `~750 ms`) **only** on read-only tools (`readOnlyHint: true`) or calls carrying a `request_id` — never auto-retrying non-idempotent mutations.
+- **Per-Connector Circuit Breaker:** Opens after 3 consecutive network/timeout failures for `20 s` (fast-failing with `NODE_OFFLINE` in `< 5 ms`), then probes once in `HALF_OPEN`.
+- **Automatic `job_id` Owner Routing:** `job_logs` and `job_stop` automatically route to the tunnel node that owns `job_id` even when `node_id` is omitted.
+- **DO SQLite Offline Async Queue:** Interactive tools fail fast with `NODE_OFFLINE`; `job_run(queue_if_offline: true)` buffers with 24h TTL and drains automatically on reconnect (`POST /test` or `queue_drain`).
+- **Self-Healing Watchdog:** `scripts/node-watchdog.ps1` + `scripts/install-autostart-windows.ps1` (or `systemd` `Restart=always` on Linux) restart `mcp-proxy` on crash and prune expired job logs (`> 7 days`).
+
+---
+
+## License & Commercial Hygiene
+
+- **Core Monorepo:** [MIT License](LICENSE) — safe for personal, team, and commercial BYO-Account SaaS deployments.
+- **Bundled / Referenced Tools:** `cloudflared` (Apache-2.0), `tbxark/mcp-proxy` (MIT), `codebase-memory-mcp` (MIT), `ripgrep` (MIT/Unlicense), `ast-grep` (MIT).
+- **Optional External Add-on:** `Serena` (`GPL-3.0-or-later`) is **not** bundled; users may optionally install it separately as an external process via `-WithSerena` / `--with-serena`.

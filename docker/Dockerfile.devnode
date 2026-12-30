@@ -1,0 +1,31 @@
+# Standardized zero-credential dev container for AllInCode isolated project runs.
+# Build locally:
+#   docker build -f docker/Dockerfile.devnode -t allincode-devnode:latest .
+FROM python:3.12-slim-bookworm
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential \
+      ca-certificates \
+      curl \
+      git \
+      ripgrep \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install modern Python toolchain (no credentials baked in)
+RUN pip install --no-cache-dir uv ruff ty pytest
+
+# Non-root developer user (uid 1000, gid 1000)
+RUN groupadd -g 1000 dev \
+    && useradd -m -u 1000 -g 1000 -s /bin/bash dev \
+    && mkdir -p /workspace /cache/uv /cache/cargo \
+    && chown -R dev:dev /workspace /cache
+
+ENV UV_CACHE_DIR=/cache/uv \
+    CARGO_HOME=/cache/cargo \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+USER dev
+WORKDIR /workspace
+
+CMD ["sleep", "infinity"]

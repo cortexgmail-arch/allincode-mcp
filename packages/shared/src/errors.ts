@@ -1,0 +1,105 @@
+import { z } from "zod";
+
+export const ERROR_CODES = {
+  NODE_OFFLINE: "NODE_OFFLINE",
+  READ_ONLY_BLOCKED: "READ_ONLY_BLOCKED",
+  KILL_SWITCH_ACTIVE: "KILL_SWITCH_ACTIVE",
+  IDEMPOTENCY_CONFLICT: "IDEMPOTENCY_CONFLICT",
+  UNAUTHORIZED: "UNAUTHORIZED",
+  INVALID_PARAMS: "INVALID_PARAMS",
+  SSRF_BLOCKED: "SSRF_BLOCKED",
+  PATH_OUTSIDE_WORKSPACE: "PATH_OUTSIDE_WORKSPACE",
+  SHA256_MISMATCH: "SHA256_MISMATCH",
+  TOOL_DISABLED_BY_POLICY: "TOOL_DISABLED_BY_POLICY"
+} as const;
+
+export const ErrorCodeSchema = z.enum([
+  ERROR_CODES.NODE_OFFLINE,
+  ERROR_CODES.READ_ONLY_BLOCKED,
+  ERROR_CODES.KILL_SWITCH_ACTIVE,
+  ERROR_CODES.IDEMPOTENCY_CONFLICT,
+  ERROR_CODES.UNAUTHORIZED,
+  ERROR_CODES.INVALID_PARAMS,
+  ERROR_CODES.SSRF_BLOCKED,
+  ERROR_CODES.PATH_OUTSIDE_WORKSPACE,
+  ERROR_CODES.SHA256_MISMATCH,
+  ERROR_CODES.TOOL_DISABLED_BY_POLICY
+]);
+
+export type ErrorCode = z.infer<typeof ErrorCodeSchema>;
+
+export const JSON_RPC_ERROR_CODES = {
+  PARSE_ERROR: -32700,
+  INVALID_REQUEST: -32600,
+  METHOD_NOT_FOUND: -32601,
+  INVALID_PARAMS: -32602,
+  INTERNAL_ERROR: -32603,
+  UNAUTHORIZED: -32001,
+  READ_ONLY_BLOCKED: -32003,
+  NODE_OFFLINE: -32004,
+  IDEMPOTENCY_CONFLICT: -32009,
+  KILL_SWITCH_ACTIVE: -32010,
+  SSRF_BLOCKED: -32011,
+  PATH_OUTSIDE_WORKSPACE: -32012,
+  SHA256_MISMATCH: -32013,
+  TOOL_DISABLED_BY_POLICY: -32014
+} as const;
+
+export class GatewayError extends Error {
+  public readonly code: ErrorCode;
+  public readonly httpStatus: number;
+  public readonly rpcCode: number;
+
+  constructor(code: ErrorCode, message: string, options?: { httpStatus?: number; rpcCode?: number }) {
+    super(message);
+    this.name = "GatewayError";
+    this.code = code;
+    this.httpStatus = options?.httpStatus ?? defaultHttpStatusForCode(code);
+    this.rpcCode = options?.rpcCode ?? defaultRpcCodeForCode(code);
+  }
+}
+
+export function defaultHttpStatusForCode(code: ErrorCode): number {
+  switch (code) {
+    case ERROR_CODES.UNAUTHORIZED:
+      return 401;
+    case ERROR_CODES.READ_ONLY_BLOCKED:
+    case ERROR_CODES.KILL_SWITCH_ACTIVE:
+    case ERROR_CODES.SSRF_BLOCKED:
+    case ERROR_CODES.PATH_OUTSIDE_WORKSPACE:
+    case ERROR_CODES.TOOL_DISABLED_BY_POLICY:
+      return 403;
+    case ERROR_CODES.IDEMPOTENCY_CONFLICT:
+    case ERROR_CODES.SHA256_MISMATCH:
+      return 409;
+    case ERROR_CODES.NODE_OFFLINE:
+      return 503;
+    case ERROR_CODES.INVALID_PARAMS:
+      return 400;
+  }
+}
+
+export function defaultRpcCodeForCode(code: ErrorCode): number {
+  switch (code) {
+    case ERROR_CODES.UNAUTHORIZED:
+      return JSON_RPC_ERROR_CODES.UNAUTHORIZED;
+    case ERROR_CODES.READ_ONLY_BLOCKED:
+      return JSON_RPC_ERROR_CODES.READ_ONLY_BLOCKED;
+    case ERROR_CODES.KILL_SWITCH_ACTIVE:
+      return JSON_RPC_ERROR_CODES.KILL_SWITCH_ACTIVE;
+    case ERROR_CODES.IDEMPOTENCY_CONFLICT:
+      return JSON_RPC_ERROR_CODES.IDEMPOTENCY_CONFLICT;
+    case ERROR_CODES.NODE_OFFLINE:
+      return JSON_RPC_ERROR_CODES.NODE_OFFLINE;
+    case ERROR_CODES.SSRF_BLOCKED:
+      return JSON_RPC_ERROR_CODES.SSRF_BLOCKED;
+    case ERROR_CODES.PATH_OUTSIDE_WORKSPACE:
+      return JSON_RPC_ERROR_CODES.PATH_OUTSIDE_WORKSPACE;
+    case ERROR_CODES.SHA256_MISMATCH:
+      return JSON_RPC_ERROR_CODES.SHA256_MISMATCH;
+    case ERROR_CODES.TOOL_DISABLED_BY_POLICY:
+      return JSON_RPC_ERROR_CODES.TOOL_DISABLED_BY_POLICY;
+    case ERROR_CODES.INVALID_PARAMS:
+      return JSON_RPC_ERROR_CODES.INVALID_PARAMS;
+  }
+}

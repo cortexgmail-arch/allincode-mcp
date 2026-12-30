@@ -1,0 +1,19 @@
+# Reference locally-managed cloudflared ingress config (zero real credentials).
+# Replace <TUNNEL_UUID>, <CREDENTIALS_JSON_PATH>, and <YOUR_TUNNEL_HOSTNAME>
+# before running `cloudflared tunnel --config configs/cloudflared.yml run`.
+
+tunnel: <TUNNEL_UUID>
+credentials-file: <CREDENTIALS_JSON_PATH>
+
+ingress:
+  # Forward strictly to local loopback mcp-proxy (127.0.0.1:8788).
+  # Protect this hostname with Cloudflare Access Service Tokens.
+  - hostname: <YOUR_TUNNEL_HOSTNAME>
+    service: http://127.0.0.1:8788
+    originRequest:
+      noTLSVerify: false
+      connectTimeout: 10s
+      httpHostHeader: 127.0.0.1:8788
+
+  # Mandatory catch-all denying all unmatched routes
+  - service: http_status:404

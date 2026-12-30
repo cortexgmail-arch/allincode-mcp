@@ -1,0 +1,119 @@
+# Production Deployment Guide — AllInCode MCP Gateway & Local Coding Node
+
+This runbook deploys the Cloudflare Worker Gateway + SQLite Durable Object (`GatewayStateDO`), secures your local Windows or Linux VPS node behind Cloudflare Tunnel + Zero Trust (zero open inbound ports), and connects any remote MCP client.
+
+---
+
+## 1. Generate Secrets (Never Commit to Git)
+
+Run locally (PowerShell or bash) to generate cryptographically random values:
+
+```bash
+# MASTER_KEY (must decode to exactly 32 bytes for AES-GCM-256)
+node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"
+
+# MCP_CLIENT_TOKEN (Bearer token for remote MCP clients)
+node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"
+
+# ADMIN_SECRET_PATH (non-guessable URL path prefix)
+node -e "console.log(require('node:crypto').randomBytes(16).toString('hex'))"
+
+# ADMIN_PASSWORD (only required if CF_ACCESS_ENABLED is not "true")
+node -e "console.log(require('node:crypto').randomBytes(24).toString('base64url'))"
+```
+
+---
+
+## 2. Configure Cloudflare Worker Secrets & Deploy `packages/gateway`
+
+> **Important:** Never set `ALLOW_LOOPBACK_DEV="true"` in production or in `wrangler.toml`.
+
+```bash
+cd packages/gateway
+
+# Set encrypted Worker secrets
+npx wrangler secret put MASTER_KEY
+npx wrangler secret put MCP_CLIENT_TOKEN
+npx wrangler secret put ADMIN_SECRET_PATH
+npx wrangler secret put ADMIN_PASSWORD
+# Optional: set CF_ACCESS_ENABLED="true" if protecting /<ADMIN_SECRET_PATH>/admin with Cloudflare Access
+
+# Deploy Worker + Durable Object SQLite migrations (v1 + v2)
+npx wrangler deploy
+```
+
+Note your deployed Worker URL: `https://<worker>.<subdomain>.workers.dev` (or custom domain).
+Verify liveness: `GET https://<worker>.<subdomain>.workers.dev/health` → `{"ok":true,"service":"allincode-mcp"}`.
+
+### Zero-Downtime `MASTER_KEY` Rotation
+1. `npx wrangler secret put PREVIOUS_MASTER_KEY` (paste current `MASTER_KEY`).
+2. `npx wrangler secret put MASTER_KEY` (paste new 32-byte base64 key).
+3. Open `/<ADMIN_SECRET_PATH>/admin` → **Settings & Security** → click **Re-Encrypt All Connectors**.
+4. Verify all connectors show `key v2`, then optionally clear `PREVIOUS_MASTER_KEY`.
+
+---
+
+## 3. Create Cloudflare Tunnel + Zero Trust Service Token
+
+1. In **Cloudflare Zero Trust → Networks → Tunnels**, create a remotely-managed Tunnel.
+2. Add a Public Hostname (e.g., `node-win.yourdomain.com`) with ingress pointing **strictly** to:
+   ```
+   http://127.0.0.1:8788
+   ```
+   *(Zero inbound firewall/router ports need to be opened.)*
+3. In **Access → Service Auth → Service Tokens**, create a Service Token and copy:
+   - `CF-Access-Client-Id`
+   - `CF-Access-Client-Secret`
+4. In **Access → Applications**, add a Self-Hosted application for `node-win.yourdomain.com` with a **Service Auth** policy allowing that Service Token.
+5. Build the monorepo and start `mcp-proxy` + `cloudflared`:
+
+**Windows (PowerShell 5.1):**
+```powershell
+npm run build
+# Start local aggregator (strictly 127.0.0.1:8788)
+.\tools\bin\mcp-proxy.exe -config .\configs\mcp-proxy.local.json
+# Optional with Serena LSP (filter removes Serena's overlapping file/shell tools):
+# .\tools\bin\mcp-proxy.exe -config .\configs\mcp-proxy.serena.example.json
+
+# In a second terminal, start outbound Cloudflare Tunnel:
+$env:CLOUDFLARE_TUNNEL_TOKEN = "<YOUR_TUNNEL_TOKEN>"
+.\scripts\setup-tunnel-windows.ps1
+```
+
+**Linux VPS (bash + optional systemd):**
+```bash
+npm run build
+./tools/bin/mcp-proxy -config ./configs/mcp-proxy.local.json &
+CLOUDFLARE_TUNNEL_TOKEN="<YOUR_TUNNEL_TOKEN>" ./scripts/setup-tunnel-linux.sh
+# Or emit a hardened systemd unit template:
+./scripts/setup-tunnel-linux.sh --print-systemd
+```
+
+*(Reference locally-managed ingress template: [cloudflared.example.yml](file:///C:/Projects/AgentWorkspace/AllInCode-MCP/configs/cloudflared.example.yml).)*
+
+---
+
+## 4. Configure Connectors & Policies in the 3-Tab `/admin` UI
+
+Open `https://<worker>.<subdomain>.workers.dev/<ADMIN_SECRET_PATH>/admin` and sign in:
+
+1. **Tab 1 — MCP Servers:**
+   - **Local Tunnel Node:** Name `win-local`, Type `tunnel_node`, Endpoint URL `https://node-win.yourdomain.com`, open **Custom / Zero Trust Headers** and enter `CF-Access-Client-Id` and `CF-Access-Client-Secret`. Click **Save Server**, then **Test Connection** (verifies `node` + `cbm` and populates cached tools).
+   - **Remote Cloud Connectors (GitHub / GitLab):** Name `github`, Type `remote_http_mcp`, Prefix `gh_`, Endpoint URL `https://api.githubcopilot.com/mcp` (or your HTTPS MCP endpoint), Bearer Token = scoped fine-grained PAT. Enable **Read-Only** if desired.
+2. **Tab 2 — Local Tools:**
+   - Review Default-ON tools (`cbm`, `serena`, `python_bundle`, `rust_bundle`, `fs_edit_safe`, `job_run`, `verify_project`).
+   - Keep **`git_push`** unchecked (`enabled=false`, **Lock from AI** checked) unless you explicitly intend to push from the Host Supervisor.
+   - Check **Lock from AI** (`ai_locked`) on any tool you want to prevent AI sessions from toggling during `session_init`.
+3. **Tab 3 — Settings & Security:**
+   - Confirm Kill Switch is off, review `default_runtime` (`docker` with automatic `native` fallback when Docker is absent) and host ceilings (`MAX_CPU`, `MAX_RAM`, `MAX_DISK`, `15%` RAM safety margin).
+   - Export a metadata-only backup (`Export Metadata` never contains `encrypted_auth_json`).
+
+---
+
+## 5. Connect a Remote MCP Client
+
+Configure any Streamable HTTP MCP client with:
+- **URL:** `https://<worker>.<subdomain>.workers.dev/mcp` (or `/<ADMIN_SECRET_PATH>/mcp`)
+- **Header:** `Authorization: Bearer <MCP_CLIENT_TOKEN>`
+
+*(Optional Docker isolated project container image: `docker build -f docker/Dockerfile.devnode -t allincode-devnode:latest .`.)*

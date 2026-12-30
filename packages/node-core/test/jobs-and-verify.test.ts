@@ -1,0 +1,195 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ERROR_CODES, GatewayError } from "@allincode/shared";
+import { JobManager, verifyProject } from "../src/index.js";
+
+describe("JobManager (job_run, job_logs, job_stop)", () => {
+  let tmpRoot = "";
+  let manager: JobManager;
+
+  beforeEach(() => {
+    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "allincode-jobs-test-"));
+    manager = new JobManager(path.join(tmpRoot, ".job-logs"));
+  });
+
+  afterEach(() => {
+    manager.disposeAll();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("completes fast commands within wait_seconds, supports replay, and rejects IDEMPOTENCY_CONFLICT", async () => {
+    const cmd = process.platform === "win32" ? 'Write-Output "hello-job"' : 'echo "hello-job"';
+    const res = await manager.runJob(tmpRoot, {
+      command: cmd,
+      project_dir: ".",
+      wait_seconds: 5,
+      request_id: "job-fast-1"
+    });
+    expect(res.status).toBe("completed");
+    expect(res.exit_code).toBe(0);
+    expect(res.eof).toBe(true);
+    expect(res.output).toContain("hello-job");
+
+    // Idempotent replay returns existing job state
+    const replay = await manager.runJob(tmpRoot, {
+      command: cmd,
+      project_dir: ".",
+      wait_seconds: 5,
+      request_id: "job-fast-1"
+    });
+    expect(replay.job_id).toBe(res.job_id);
+    expect(replay.replayed).toBe(true);
+
+    // Mismatched command with same request_id -> IDEMPOTENCY_CONFLICT
+    await expect(
+      manager.runJob(tmpRoot, {
+        command: process.platform === "win32" ? 'Write-Output "other"' : 'echo "other"',
+        project_dir: ".",
+        request_id: "job-fast-1"
+      })
+    ).rejects.toMatchObject({ code: ERROR_CODES.IDEMPOTENCY_CONFLICT });
+
+    // Workspace jail enforced on project_dir
+    await expect(
+      manager.runJob(tmpRoot, {
+        command: cmd,
+        project_dir: "../outside",
+        request_id: "job-escape"
+      })
+    ).rejects.toMatchObject({ code: ERROR_CODES.PATH_OUTSIDE_WORKSPACE });
+  });
+
+  it("streams async logs by byte offset and stops a sleeping subprocess cleanly", async () => {
+    const sleepCmd =
+      process.platform === "win32"
+        ? 'Write-Output "tick-1"; Start-Sleep -Seconds 30; Write-Output "tick-2"'
+        : 'echo "tick-1"; sleep 30; echo "tick-2"';
+
+    const started = await manager.runJob(tmpRoot, {
+      command: sleepCmd,
+      wait_seconds: 1,
+      timeout_seconds: 60,
+      request_id: "job-sleep-1"
+    });
+    expect(started.status).toBe("running");
+    expect(started.eof).toBe(false);
+
+    // Poll briefly until tick-1 appears in logs
+    let chunk1 = "";
+    let nextOffset = 0;
+    for (let i = 0; i < 20; i++) {
+      const logs = manager.readLogs({ job_id: started.job_id, offset: 0, limit_kb: 1 });
+      if (logs.chunk.includes("tick-1")) {
+        chunk1 = logs.chunk;
+        nextOffset = logs.next_offset;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    expect(chunk1).toContain("tick-1");
+    expect(nextOffset).toBeGreaterThan(0);
+
+    // Reading from nextOffset does not repeat tick-1
+    const tail = manager.readLogs({ job_id: started.job_id, offset: nextOffset, limit_kb: 1 });
+    expect(tail.chunk).not.toContain("tick-1");
+
+    // Stop kills process tree cleanly
+    const stopped = await manager.stopJob(started.job_id);
+    expect(stopped.status).toBe("stopped");
+    expect(stopped.stopped).toBe(true);
+
+    const afterStop = manager.readLogs({ job_id: started.job_id, offset: 0, limit_kb: 1 });
+    expect(afterStop.status).toBe("stopped");
+    expect(afterStop.eof).toBe(true);
+  }, 15_000);
+});
+
+describe("verify_project", () => {
+  let tmpRoot = "";
+
+  beforeEach(() => {
+    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "allincode-verify-test-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("verifies a real Python fixture (failing lint/test -> compact errors, then clean pass)", async () => {
+    const pyDir = path.join(tmpRoot, "py-proj");
+    fs.mkdirSync(pyDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(pyDir, "pyproject.toml"),
+      `[project]\nname = "sample"\nversion = "0.1.0"\nrequires-python = ">=3.11"\n`,
+      "utf8"
+    );
+
+    // 1. Failing Python fixture (unused import, bad formatting, type error, failing test)
+    fs.writeFileSync(
+      path.join(pyDir, "app.py"),
+      `import os\n\ndef add(a: int, b: int)->int:\n  return "bad"\n`,
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(pyDir, "test_app.py"),
+      `from app import add\n\ndef test_add() -> None:\n    assert add(2, 3) == 5\n`,
+      "utf8"
+    );
+
+    const failRes = await verifyProject(tmpRoot, { project_dir: "py-proj", max_errors: 25 });
+    expect(failRes.stack).toBe("python");
+    expect(failRes.ok).toBe(false);
+    const ruffCheck = failRes.gates.find((g) => g.name === "ruff_check")!;
+    expect(ruffCheck.status).toBe("failed");
+    expect(ruffCheck.error_count).toBeGreaterThan(0);
+    const pytestGate = failRes.gates.find((g) => g.name === "pytest")!;
+    expect(pytestGate.status).toBe("failed");
+
+    // 2. Clean passing Python fixture
+    fs.writeFileSync(
+      path.join(pyDir, "app.py"),
+      `def add(a: int, b: int) -> int:\n    return a + b\n`,
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(pyDir, "test_app.py"),
+      `from app import add\n\n\ndef test_add() -> None:\n    assert add(2, 3) == 5\n`,
+      "utf8"
+    );
+
+    const passRes = await verifyProject(tmpRoot, { project_dir: "py-proj", max_errors: 25 });
+    expect(passRes.stack).toBe("python");
+    expect(passRes.ok).toBe(true);
+    expect(passRes.gates.every((g) => g.status === "passed")).toBe(true);
+  }, 30_000);
+
+  it("skips missing cargo gates gracefully instead of crashing", async () => {
+    const rsDir = path.join(tmpRoot, "rs-proj");
+    fs.mkdirSync(rsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(rsDir, "Cargo.toml"),
+      `[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n`,
+      "utf8"
+    );
+    const res = await verifyProject(tmpRoot, { project_dir: "rs-proj" });
+    expect(res.stack).toBe("rust");
+    // On hosts without cargo all gates are skipped (ok: true); if cargo IS installed this stays valid too.
+    expect(res.gates.some((g) => g.name === "cargo_check")).toBe(true);
+    for (const g of res.gates) {
+      if (g.status === "skipped") {
+        expect(g.reason).toBeTruthy();
+      }
+    }
+  });
+
+  it("rejects pytest_target path escapes outside WORKSPACE_ROOT", async () => {
+    const pyDir = path.join(tmpRoot, "py-sec");
+    fs.mkdirSync(pyDir, { recursive: true });
+    fs.writeFileSync(path.join(pyDir, "pyproject.toml"), `[project]\nname = "sec"\nversion = "0.1.0"\n`, "utf8");
+    await expect(
+      verifyProject(tmpRoot, { project_dir: "py-sec", pytest_target: "../../outside.py" })
+    ).rejects.toBeInstanceOf(GatewayError);
+  });
+});

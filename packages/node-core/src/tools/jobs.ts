@@ -1,0 +1,486 @@
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { ERROR_CODES, GatewayError } from "@allincode/shared";
+import { resolveJailedPath, toWorkspaceRelativePosix } from "../security/workspace.js";
+import { sha256HexSync } from "./fs-tools.js";
+
+export const MAX_JOB_LOG_BYTES = 4 * 1024 * 1024;
+const TRUNCATION_MARKER = "\n[...LOG TRUNCATED AT 4 MB...]\n";
+
+export type JobStatus = "running" | "completed" | "failed" | "stopped";
+
+interface InternalJobRecord {
+  jobId: string;
+  requestId: string;
+  command: string;
+  projectDir: string;
+  status: JobStatus;
+  pid: number | null;
+  exitCode: number | null;
+  logPath: string;
+  totalBytes: number;
+  truncated: boolean;
+  timedOut: boolean;
+  startedAt: number;
+  endedAt: number | null;
+  child: ChildProcess | null;
+  timeoutTimer: ReturnType<typeof setTimeout> | null;
+  exitPromise: Promise<void>;
+}
+
+export interface JobRunInput {
+  command: string;
+  project_dir?: string;
+  wait_seconds?: number;
+  timeout_seconds?: number;
+  request_id: string;
+  queue_if_offline?: boolean;
+  ttl_hours?: number;
+}
+
+export interface JobRunResult {
+  job_id: string;
+  status: JobStatus;
+  pid?: number | null;
+  exit_code?: number | null;
+  output?: string;
+  next_offset: number;
+  total_bytes: number;
+  eof: boolean;
+  duration_ms: number;
+  timed_out?: boolean;
+  replayed?: boolean;
+}
+
+export interface JobLogsResult {
+  job_id: string;
+  status: JobStatus;
+  exit_code: number | null;
+  offset: number;
+  next_offset: number;
+  total_bytes: number;
+  eof: boolean;
+  truncated: boolean;
+  chunk: string;
+}
+
+export interface JobStopResult {
+  job_id: string;
+  status: JobStatus;
+  pid: number | null;
+  exit_code: number | null;
+  stopped: boolean;
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  const pairs: string[] = [];
+  for (const key of keys) {
+    const val = record[key];
+    if (val === undefined) continue;
+    pairs.push(`${JSON.stringify(key)}:${canonicalJson(val)}`);
+  }
+  return `{${pairs.join(",")}}`;
+}
+
+function getShellInvocation(command: string): { file: string; args: string[]; detached: boolean } {
+  if (process.platform === "win32") {
+    return {
+      file: "powershell.exe",
+      args: ["-NoProfile", "-NonInteractive", "-Command", command],
+      detached: false
+    };
+  }
+  return {
+    file: "bash",
+    args: ["-lc", command],
+    detached: true
+  };
+}
+
+function killProcessTreeSync(child: ChildProcess | null, pid: number | null): void {
+  if (pid === null) {
+    return;
+  }
+  if (process.platform === "win32") {
+    try {
+      spawnSync("taskkill", ["/T", "/F", "/PID", String(pid)], {
+        windowsHide: true,
+        stdio: "ignore",
+        timeout: 5000
+      });
+    } catch {
+      // Fallback below
+    }
+    try {
+      child?.kill("SIGKILL");
+    } catch {
+      // Process already exited
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    try {
+      child?.kill("SIGKILL");
+    } catch {
+      // Process already exited
+    }
+  }
+}
+
+/**
+ * Slices a buffer without splitting a trailing multi-byte UTF-8 sequence
+ * when more bytes remain to be read.
+ */
+function safeUtf8SliceLength(buf: Buffer, hasMoreBytes: boolean): number {
+  if (!hasMoreBytes || buf.byteLength === 0) {
+    return buf.byteLength;
+  }
+  // Walk back over continuation bytes (10xxxxxx) at the end of the chunk
+  let idx = buf.byteLength - 1;
+  let contCount = 0;
+  while (idx >= 0 && (buf[idx]! & 0xc0) === 0x80 && contCount < 3) {
+    idx--;
+    contCount++;
+  }
+  if (idx < 0) {
+    return buf.byteLength;
+  }
+  const lead = buf[idx]!;
+  let expectedLen = 1;
+  if ((lead & 0xe0) === 0xc0) expectedLen = 2;
+  else if ((lead & 0xf0) === 0xe0) expectedLen = 3;
+  else if ((lead & 0xf8) === 0xf0) expectedLen = 4;
+
+  const actualLen = buf.byteLength - idx;
+  if (actualLen < expectedLen) {
+    return idx;
+  }
+  return buf.byteLength;
+}
+
+function readLogChunk(
+  logPath: string,
+  offset: number,
+  maxBytes: number,
+  totalBytes: number
+): { chunk: string; nextOffset: number; safeOffset: number } {
+  const safeOffset = Math.min(Math.max(0, Math.trunc(offset)), totalBytes);
+  if (safeOffset >= totalBytes || !fs.existsSync(logPath)) {
+    return { chunk: "", nextOffset: safeOffset, safeOffset };
+  }
+  const toRead = Math.min(maxBytes, totalBytes - safeOffset);
+  const fd = fs.openSync(logPath, "r");
+  try {
+    const buf = Buffer.alloc(toRead);
+    const bytesRead = fs.readSync(fd, buf, 0, toRead, safeOffset);
+    const slice = buf.subarray(0, bytesRead);
+    const hasMore = safeOffset + bytesRead < totalBytes;
+    const safeLen = safeUtf8SliceLength(slice, hasMore);
+    return {
+      chunk: slice.subarray(0, safeLen).toString("utf8"),
+      nextOffset: safeOffset + safeLen,
+      safeOffset
+    };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export class JobManager {
+  private readonly jobs = new Map<string, InternalJobRecord>();
+  private readonly idempotency = new Map<string, { argsSha256: string; jobId: string }>();
+  private readonly logDir: string;
+
+  constructor(logDir?: string) {
+    this.logDir = logDir ?? path.join(os.tmpdir(), `allincode-node-core-jobs-${process.pid}`);
+    fs.mkdirSync(this.logDir, { recursive: true });
+  }
+
+  public async runJob(workspaceRoot: string, input: JobRunInput): Promise<JobRunResult> {
+    const command = input.command.trim();
+    if (command.length === 0) {
+      throw new GatewayError(ERROR_CODES.INVALID_PARAMS, "job_run requires a non-empty command.");
+    }
+    if (!input.request_id || input.request_id.trim().length === 0) {
+      throw new GatewayError(ERROR_CODES.INVALID_PARAMS, "job_run requires a non-empty request_id.");
+    }
+
+    const jailedCwd = resolveJailedPath(workspaceRoot, input.project_dir ?? ".", { allowRoot: true });
+    if (!fs.existsSync(jailedCwd) || !fs.statSync(jailedCwd).isDirectory()) {
+      throw new GatewayError(
+        ERROR_CODES.INVALID_PARAMS,
+        `project_dir '${input.project_dir ?? "."}' is not an existing directory.`
+      );
+    }
+    const relProjectDir = toWorkspaceRelativePosix(workspaceRoot, jailedCwd) || ".";
+
+    const waitSeconds = Math.min(Math.max(0, input.wait_seconds ?? 5), 15);
+    const timeoutSeconds = Math.min(Math.max(1, input.timeout_seconds ?? 120), 600);
+    const scopeKey = `job_run:${input.request_id}`;
+    const argsSha256 = sha256HexSync(
+      canonicalJson({
+        command,
+        project_dir: relProjectDir,
+        timeout_seconds: timeoutSeconds
+      })
+    );
+
+    const existingIdem = this.idempotency.get(scopeKey);
+    if (existingIdem) {
+      if (existingIdem.argsSha256 !== argsSha256) {
+        throw new GatewayError(
+          ERROR_CODES.IDEMPOTENCY_CONFLICT,
+          `request_id '${input.request_id}' was already used for job_run with different arguments.`
+        );
+      }
+      const existingJob = this.jobs.get(existingIdem.jobId)!;
+      return this.buildRunSnapshot(existingJob, true);
+    }
+
+    const jobId = `job_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    const logPath = path.join(this.logDir, `${jobId}.log`);
+    fs.writeFileSync(logPath, Buffer.alloc(0));
+
+    const shell = getShellInvocation(command);
+    const startedAt = Date.now();
+
+    const child = spawn(shell.file, shell.args, {
+      cwd: jailedCwd,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      detached: shell.detached
+    });
+
+    let resolveExit!: () => void;
+    const exitPromise = new Promise<void>((resolve) => {
+      resolveExit = resolve;
+    });
+
+    const record: InternalJobRecord = {
+      jobId,
+      requestId: input.request_id,
+      command,
+      projectDir: relProjectDir,
+      status: "running",
+      pid: child.pid ?? null,
+      exitCode: null,
+      logPath,
+      totalBytes: 0,
+      truncated: false,
+      timedOut: false,
+      startedAt,
+      endedAt: null,
+      child,
+      timeoutTimer: null,
+      exitPromise
+    };
+
+    const appendChunk = (chunk: Buffer): void => {
+      if (record.truncated || chunk.byteLength === 0) {
+        return;
+      }
+      const remaining = MAX_JOB_LOG_BYTES - record.totalBytes;
+      if (remaining <= 0) {
+        record.truncated = true;
+        return;
+      }
+      if (chunk.byteLength <= remaining) {
+        fs.appendFileSync(record.logPath, chunk);
+        record.totalBytes += chunk.byteLength;
+      } else {
+        const marker = Buffer.from(TRUNCATION_MARKER, "utf8");
+        const keep = Math.max(0, remaining - marker.byteLength);
+        if (keep > 0) {
+          fs.appendFileSync(record.logPath, chunk.subarray(0, keep));
+          record.totalBytes += keep;
+        }
+        fs.appendFileSync(record.logPath, marker);
+        record.totalBytes += marker.byteLength;
+        record.truncated = true;
+      }
+    };
+
+    child.stdout?.on("data", (data: Buffer | string) => {
+      appendChunk(Buffer.isBuffer(data) ? data : Buffer.from(data, "utf8"));
+    });
+    child.stderr?.on("data", (data: Buffer | string) => {
+      appendChunk(Buffer.isBuffer(data) ? data : Buffer.from(data, "utf8"));
+    });
+
+    const finalize = (exitCode: number | null): void => {
+      if (record.timeoutTimer) {
+        clearTimeout(record.timeoutTimer);
+        record.timeoutTimer = null;
+      }
+      if (record.endedAt === null) {
+        record.endedAt = Date.now();
+        record.exitCode = exitCode;
+        if (record.status === "running") {
+          record.status = exitCode === 0 && !record.timedOut ? "completed" : "failed";
+        }
+      }
+      record.child = null;
+      resolveExit();
+    };
+
+    child.once("error", (err) => {
+      appendChunk(Buffer.from(`\n[spawn error] ${err.message}\n`, "utf8"));
+      finalize(-1);
+    });
+    child.once("close", (code) => {
+      finalize(code);
+    });
+
+    record.timeoutTimer = setTimeout(() => {
+      if (record.status === "running") {
+        record.timedOut = true;
+        appendChunk(Buffer.from(`\n[job timed out after ${timeoutSeconds}s]\n`, "utf8"));
+        killProcessTreeSync(record.child, record.pid);
+      }
+    }, timeoutSeconds * 1000);
+
+    this.jobs.set(jobId, record);
+    this.idempotency.set(scopeKey, { argsSha256, jobId });
+
+    if (waitSeconds > 0) {
+      let waitTimer: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        record.exitPromise,
+        new Promise<void>((resolve) => {
+          waitTimer = setTimeout(resolve, waitSeconds * 1000);
+        })
+      ]);
+      if (waitTimer) {
+        clearTimeout(waitTimer);
+      }
+    }
+
+    return this.buildRunSnapshot(record, false);
+  }
+
+  private buildRunSnapshot(record: InternalJobRecord, replayed: boolean): JobRunResult {
+    const durationMs = (record.endedAt ?? Date.now()) - record.startedAt;
+    if (record.status === "running") {
+      return {
+        job_id: record.jobId,
+        status: "running",
+        pid: record.pid,
+        next_offset: 0,
+        total_bytes: record.totalBytes,
+        eof: false,
+        duration_ms: durationMs,
+        ...(replayed ? { replayed: true } : {})
+      };
+    }
+
+    const previewLimit = 32 * 1024;
+    const { chunk, nextOffset } = readLogChunk(record.logPath, 0, previewLimit, record.totalBytes);
+    return {
+      job_id: record.jobId,
+      status: record.status,
+      exit_code: record.exitCode,
+      output: chunk,
+      next_offset: nextOffset,
+      total_bytes: record.totalBytes,
+      eof: nextOffset >= record.totalBytes,
+      duration_ms: durationMs,
+      ...(record.timedOut ? { timed_out: true } : {}),
+      ...(replayed ? { replayed: true } : {})
+    };
+  }
+
+  public readLogs(input: { job_id: string; offset?: number; limit_kb?: number }): JobLogsResult {
+    const record = this.jobs.get(input.job_id);
+    if (!record) {
+      throw new GatewayError(ERROR_CODES.INVALID_PARAMS, `Unknown job_id '${input.job_id}'.`);
+    }
+    const limitKb = Math.min(Math.max(1, Math.trunc(input.limit_kb ?? 32)), 128);
+    const maxBytes = limitKb * 1024;
+    const { chunk, nextOffset, safeOffset } = readLogChunk(
+      record.logPath,
+      input.offset ?? 0,
+      maxBytes,
+      record.totalBytes
+    );
+    const eof = record.status !== "running" && nextOffset >= record.totalBytes;
+
+    return {
+      job_id: record.jobId,
+      status: record.status,
+      exit_code: record.exitCode,
+      offset: safeOffset,
+      next_offset: nextOffset,
+      total_bytes: record.totalBytes,
+      eof,
+      truncated: record.truncated,
+      chunk
+    };
+  }
+
+  public async stopJob(jobId: string): Promise<JobStopResult> {
+    const record = this.jobs.get(jobId);
+    if (!record) {
+      throw new GatewayError(ERROR_CODES.INVALID_PARAMS, `Unknown job_id '${jobId}'.`);
+    }
+    if (record.status === "running") {
+      record.status = "stopped";
+      if (record.timeoutTimer) {
+        clearTimeout(record.timeoutTimer);
+        record.timeoutTimer = null;
+      }
+      killProcessTreeSync(record.child, record.pid);
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        record.exitPromise,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, 3000);
+        })
+      ]);
+      if (timer) {
+        clearTimeout(timer);
+      }
+      if (record.endedAt === null) {
+        record.endedAt = Date.now();
+      }
+    }
+
+    return {
+      job_id: record.jobId,
+      status: record.status,
+      pid: record.pid,
+      exit_code: record.exitCode,
+      stopped: true
+    };
+  }
+
+  public disposeAll(): void {
+    for (const record of this.jobs.values()) {
+      if (record.timeoutTimer) {
+        clearTimeout(record.timeoutTimer);
+        record.timeoutTimer = null;
+      }
+      if (record.status === "running") {
+        record.status = "stopped";
+        killProcessTreeSync(record.child, record.pid);
+      }
+    }
+    try {
+      fs.rmSync(this.logDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort temp cleanup
+    }
+  }
+}

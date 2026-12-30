@@ -1,0 +1,44 @@
+{
+  "mcpProxy": {
+    "baseURL": "http://127.0.0.1:8788",
+    "addr": "127.0.0.1:8788",
+    "name": "allincode-local-mcp-proxy",
+    "version": "0.2.0",
+    "type": "streamable-http",
+    "startupGracePeriod": "60s",
+    "options": {
+      "panicIfInvalid": false,
+      "logEnabled": true
+    }
+  },
+  "mcpServers": {
+    "node": {
+      "command": "node",
+      "args": ["packages/node-core/dist/index.js"],
+      "timeout": "30s",
+      "env": {
+        "WORKSPACE_ROOT": "C:\\Projects\\AgentWorkspace\\AllInCode-MCP"
+      },
+      "options": {
+        "panicIfInvalid": true,
+        "logEnabled": true
+      }
+    },
+    "cbm": {
+      "command": "tools/bin/codebase-memory-mcp.exe",
+      "args": [],
+      "timeout": "30s",
+      "env": {
+        "CBM_LOG_LEVEL": "warn"
+      },
+      "options": {
+        "panicIfInvalid": true,
+        "logEnabled": true,
+        "toolFilter": {
+          "mode": "block",
+          "list": ["search_code"]
+        }
+      }
+    }
+  }
+}
