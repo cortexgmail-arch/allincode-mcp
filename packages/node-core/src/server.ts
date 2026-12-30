@@ -21,7 +21,7 @@ import {
 } from "./tools/session.js";
 import { verifyProject } from "./tools/verify.js";
 
-export const NODE_CORE_VERSION = "0.1.0";
+export const NODE_CORE_VERSION = "1.0.0";
 
 export function createNodeCoreContext(options?: {
   workspaceRoot?: string;

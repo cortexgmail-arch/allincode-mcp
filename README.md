@@ -57,9 +57,9 @@ Local / VPS Node (127.0.0.1:8788, never 0.0.0.0)
    cd allincode-mcp
    ```
 2. **Run the one-click launcher:**
-   - **Windows:** Double-click **`Start-AllInCode.bat`** in the repository root folder. It runs the full setup in one window: installs tools, builds `AllInCodeTray.exe` right in the repo root, deploys your Cloudflare Worker (browser OAuth), lets you set your own **Admin Password**, auto-fills `configs/tray.local.json`, and offers to launch **`AllInCodeTray.exe`** immediately.
-   - **Linux / macOS:** Run `./start.sh`.
-3. **Connect your AI Client:** Right-click the blue **AI** tray icon → **Open Admin UI**, sign in with the **Admin Password** you just created, and copy your **MCP Endpoint URL** and **OAuth Client ID / Client Secret** (or `MCP_CLIENT_TOKEN`) into Gemini, Claude, or your MCP client.
+   - **Windows:** Double-click **`Start-AllInCode.bat`** in the repository root folder. It runs the full setup in one window: installs tools, builds `AllInCodeTray.exe` right in the repo root, deploys your Cloudflare Worker (browser OAuth), lets you set your own **Admin Password**, auto-fills `configs/tray.local.json`, and offers to launch **`AllInCodeTray.exe`** immediately. Re-running `Start-AllInCode.bat` after a `git pull` automatically detects the new commit, stops any running Tray, rebuilds, redeploys (preserving your secrets), and relaunches.
+   - **Linux / macOS:** Run `./start.sh` (also auto-detects new commits after `git pull`).
+3. **Connect your AI Client:** On first launch, all 3 local connectors (**Local Node**, **Local CBM**, **Local Serena**) auto-register and auto-probe automatically. Right-click the blue **AI** tray icon → **Open Admin UI**, sign in with the **Admin Password** you created, and copy your **MCP Endpoint URL** and **OAuth Client ID / Client Secret** (or `MCP_CLIENT_TOKEN`) into Gemini, Claude, or your MCP client.
 
 ---
 

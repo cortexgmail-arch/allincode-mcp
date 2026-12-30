@@ -90,7 +90,7 @@ async function ensureLocalSession(channel, targetUrl) {
         params: {
           protocolVersion: "2025-11-25",
           capabilities: {},
-          clientInfo: { name: "allincode-poll-bridge", version: "0.1.0" }
+          clientInfo: { name: "allincode-poll-bridge", version: "1.0.0" }
         }
       })
     });

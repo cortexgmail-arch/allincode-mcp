@@ -511,7 +511,7 @@ async function probeSingleEndpoint(
     {
       protocolVersion: DEFAULT_MCP_PROTOCOL_VERSION,
       capabilities: {},
-      clientInfo: { name: "allincode-mcp", version: "0.1.0" }
+      clientInfo: { name: "allincode-mcp", version: "1.0.0" }
     },
     TOOLS_LIST_TIMEOUT_MS
   );
