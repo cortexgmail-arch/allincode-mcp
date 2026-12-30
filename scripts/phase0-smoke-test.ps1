@@ -6,7 +6,7 @@
 
 .DESCRIPTION
     1. Validates configs/mcp-proxy.local.json with `mcp-proxy.exe -check-config`.
-    2. Starts mcp-proxy.exe bound strictly to 127.0.0.1:8787.
+    2. Starts mcp-proxy.exe bound strictly to 127.0.0.1:8788.
     3. Polls /_healthz and /_readyz until HTTP 200 (with timeout).
     4. Sends MCP JSON-RPC `initialize` over Streamable HTTP and verifies 200 OK,
        capabilities, protocolVersion, and optional Mcp-Session-Id header.

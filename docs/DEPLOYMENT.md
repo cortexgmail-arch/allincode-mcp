@@ -72,8 +72,9 @@ Verify liveness: `GET https://<worker>.<subdomain>.workers.dev/health` → `{"ok
 npm run build
 # Start local aggregator (strictly 127.0.0.1:8788)
 .\tools\bin\mcp-proxy.exe -config .\configs\mcp-proxy.local.json
-# Optional with Serena LSP (filter removes Serena's overlapping file/shell tools):
-# .\tools\bin\mcp-proxy.exe -config .\configs\mcp-proxy.serena.example.json
+# Optional: run Serena 2.1+ LSP natively over Streamable HTTP (protocol 2025-11-25,
+# recommended when mcp-proxy 1.8.0 stdio rejects 2025-11-25) and expose via a tunnel route or connector:
+# serena start-mcp-server --transport streamable-http --host 127.0.0.1 --port 8791 --agent-interface tools --project-from-cwd --enable-web-dashboard false --open-web-dashboard false
 
 # In a second terminal, start outbound Cloudflare Tunnel:
 $env:CLOUDFLARE_TUNNEL_TOKEN = "<YOUR_TUNNEL_TOKEN>"
@@ -89,7 +90,7 @@ CLOUDFLARE_TUNNEL_TOKEN="<YOUR_TUNNEL_TOKEN>" ./scripts/setup-tunnel-linux.sh
 ./scripts/setup-tunnel-linux.sh --print-systemd
 ```
 
-*(Reference locally-managed ingress template: [cloudflared.example.yml](file:///C:/Projects/AgentWorkspace/AllInCode-MCP/configs/cloudflared.example.yml).)*
+*(Reference locally-managed ingress template: [configs/cloudflared.example.yml](../configs/cloudflared.example.yml).)*
 
 ---
 
