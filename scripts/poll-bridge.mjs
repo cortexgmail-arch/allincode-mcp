@@ -3,8 +3,12 @@
  * Outbound HTTPS-443 Long-Poll Bridge for AllInCode-MCP.
  * Runs 4 concurrent outbound HTTPS pollers against the Cloudflare Worker
  * (`/node-poll/next` & `/node-poll/reply`) and forwards JSON-RPC requests
- * to local MCP servers (`node-core`, `cbm`, `serena`) with automatic
- * `Mcp-Session-Id` handshake caching, deduplicated session init, and timeouts.
+ * to local MCP servers (`node-core`, `cbm`, `serena`) with:
+ *   - Per-channel local readiness detection (never advertises a channel until
+ *     its local MCP server actually responds 200 OK to `initialize`)
+ *   - Automatic `Mcp-Session-Id` handshake caching (including stateless caching
+ *     for `mcp-proxy` so `node` & `cbm` never waste extra `initialize` calls)
+ *   - Deduplicated session init and bounded timeouts (< Gateway's 15s timeout)
  */
 
 const GATEWAY_BASE = (process.env.GATEWAY_URL || "").replace(/\/+$/, "");
@@ -14,8 +18,10 @@ const BRIDGE_TOKEN = DEDICATED_BRIDGE_TOKEN || LEGACY_CLIENT_TOKEN;
 const LOCAL_PROXY_AUTH_TOKEN = (process.env.LOCAL_PROXY_AUTH_TOKEN || "").trim();
 const POLL_WORKERS = Number.parseInt(process.env.POLL_WORKERS || "4", 10) || 4;
 const WAIT_MS = Number.parseInt(process.env.POLL_WAIT_MS || "20000", 10) || 20000;
-const LOCAL_TIMEOUT_MS = Number.parseInt(process.env.POLL_LOCAL_TIMEOUT_MS || "20000", 10) || 20000;
+const LOCAL_TIMEOUT_MS = Number.parseInt(process.env.POLL_LOCAL_TIMEOUT_MS || "12000", 10) || 12000;
 const REPLY_TIMEOUT_MS = 10_000;
+const READINESS_INTERVAL_MS = 3_000;
+const STATELESS_SESSION = "__stateless__";
 
 if (!GATEWAY_BASE || !BRIDGE_TOKEN) {
   console.error("Missing GATEWAY_URL or NODE_BRIDGE_TOKEN (or legacy MCP_CLIENT_TOKEN) env var.");
@@ -62,13 +68,17 @@ function normalizeIncomingHeaders(rawHeaders) {
   return out;
 }
 
-const channelNames = Object.keys(CHANNELS);
-const sessionCache = new Map(); // channel -> Mcp-Session-Id
+const allChannelNames = Object.keys(CHANNELS);
+const readyChannels = new Set();
+const lastReadinessNote = new Map();
+const sessionCache = new Map(); // channel -> Mcp-Session-Id | STATELESS_SESSION
 const sessionInitInFlight = new Map(); // channel -> Promise<string | null>
 
 async function ensureLocalSession(channel, targetUrl) {
   const cached = sessionCache.get(channel);
-  if (cached) return cached;
+  if (cached) {
+    return cached === STATELESS_SESSION ? null : cached;
+  }
 
   const existingPromise = sessionInitInFlight.get(channel);
   if (existingPromise) return existingPromise;
@@ -76,7 +86,7 @@ async function ensureLocalSession(channel, targetUrl) {
   const initPromise = (async () => {
     const initResp = await fetch(targetUrl, {
       method: "POST",
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(10_000),
       headers: {
         "content-type": "application/json",
         accept: "application/json, text/event-stream",
@@ -120,8 +130,11 @@ async function ensureLocalSession(channel, targetUrl) {
           params: {}
         })
       }).catch(() => {});
+      return sid;
     }
-    return sid || null;
+
+    sessionCache.set(channel, STATELESS_SESSION);
+    return null;
   })();
 
   sessionInitInFlight.set(channel, initPromise);
@@ -131,6 +144,61 @@ async function ensureLocalSession(channel, targetUrl) {
     if (sessionInitInFlight.get(channel) === initPromise) {
       sessionInitInFlight.delete(channel);
     }
+  }
+}
+
+async function probeLocalChannelReady(channel) {
+  const targetUrl = CHANNELS[channel];
+  try {
+    const resp = await fetch(targetUrl, {
+      method: "POST",
+      signal: AbortSignal.timeout(4_000),
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        "mcp-protocol-version": "2025-11-25",
+        ...buildLocalAuthHeaders(channel)
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: `ready_${Date.now()}`,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-11-25",
+          capabilities: {},
+          clientInfo: { name: "allincode-poll-bridge", version: "1.0.0" }
+        }
+      })
+    });
+    const sid = resp.headers.get("mcp-session-id");
+    await resp.text().catch(() => "");
+    if (resp.ok) {
+      if (sid) {
+        sessionCache.set(channel, sid);
+        await fetch(targetUrl, {
+          method: "POST",
+          signal: AbortSignal.timeout(4_000),
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            "mcp-protocol-version": "2025-11-25",
+            "mcp-session-id": sid,
+            ...buildLocalAuthHeaders(channel)
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            method: "notifications/initialized",
+            params: {}
+          })
+        }).catch(() => {});
+      } else {
+        sessionCache.set(channel, STATELESS_SESSION);
+      }
+      return { ok: true, note: "200 OK" };
+    }
+    return { ok: false, note: `HTTP ${resp.status}` };
+  } catch (err) {
+    return { ok: false, note: String(err?.cause?.code || err?.message || err) };
   }
 }
 
@@ -238,9 +306,84 @@ async function submitReplyWithRetry(reqId, result) {
   }
 }
 
+async function announceChannelNow(channel) {
+  // Send a short long-poll so GatewayStateDO immediately auto-seeds & probes the newly ready channel
+  try {
+    const res = await fetch(`${GATEWAY_BASE}/node-poll/next`, {
+      method: "POST",
+      signal: AbortSignal.timeout(12_000),
+      headers: {
+        authorization: `Bearer ${BRIDGE_TOKEN}`,
+        "content-type": "application/json"
+      },
+      body: JSON.stringify({ channels: [channel], wait_ms: 5_000 })
+    });
+    if (res.status === 200) {
+      const job = await res.json();
+      let result;
+      try {
+        result = await forwardToLocal(job);
+      } catch (err) {
+        result = {
+          status: 502,
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ error: String(err?.message || err) })
+        };
+      }
+      await submitReplyWithRetry(job.req_id, result);
+    }
+  } catch {
+    // Main poll loops will also pick it up
+  }
+}
+
+let pollersStarted = false;
+function ensurePollersStarted() {
+  if (pollersStarted) return;
+  pollersStarted = true;
+  console.log(
+    `[allincode-poll-bridge] starting ${POLL_WORKERS} HTTPS-443 pollers -> ${GATEWAY_BASE}`
+  );
+  for (let i = 1; i <= POLL_WORKERS; i++) {
+    pollLoop(i);
+  }
+}
+
+async function readinessLoop() {
+  while (true) {
+    const pending = allChannelNames.filter((ch) => !readyChannels.has(ch));
+    if (pending.length === 0) {
+      return;
+    }
+    await Promise.all(
+      pending.map(async (ch) => {
+        const res = await probeLocalChannelReady(ch);
+        if (res.ok) {
+          readyChannels.add(ch);
+          console.log(`[allincode-poll-bridge] local channel READY: ${ch} (${CHANNELS[ch]})`);
+          if (pollersStarted) {
+            void announceChannelNow(ch);
+          } else {
+            ensurePollersStarted();
+          }
+        } else if (lastReadinessNote.get(ch) !== res.note) {
+          lastReadinessNote.set(ch, res.note);
+          console.log(`[allincode-poll-bridge] waiting for ${ch} (${CHANNELS[ch]}): ${res.note}`);
+        }
+      })
+    );
+    await new Promise((r) => setTimeout(r, READINESS_INTERVAL_MS));
+  }
+}
+
 async function pollLoop(workerId) {
   let backoffMs = 500;
   while (true) {
+    const activeChannels = Array.from(readyChannels);
+    if (activeChannels.length === 0) {
+      await new Promise((r) => setTimeout(r, 1000));
+      continue;
+    }
     try {
       const res = await fetch(`${GATEWAY_BASE}/node-poll/next`, {
         method: "POST",
@@ -249,7 +392,7 @@ async function pollLoop(workerId) {
           authorization: `Bearer ${BRIDGE_TOKEN}`,
           "content-type": "application/json"
         },
-        body: JSON.stringify({ channels: channelNames, wait_ms: WAIT_MS })
+        body: JSON.stringify({ channels: activeChannels, wait_ms: WAIT_MS })
       });
 
       if (res.status === 204) {
@@ -287,8 +430,6 @@ async function pollLoop(workerId) {
 }
 
 console.log(
-  `[allincode-poll-bridge] starting ${POLL_WORKERS} HTTPS-443 pollers -> ${GATEWAY_BASE} for channels: ${channelNames.join(", ")}`
+  `[allincode-poll-bridge] waiting for local MCP channels before polling ${GATEWAY_BASE}: ${allChannelNames.join(", ")}`
 );
-for (let i = 1; i <= POLL_WORKERS; i++) {
-  pollLoop(i);
-}
+void readinessLoop();

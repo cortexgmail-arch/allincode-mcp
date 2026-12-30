@@ -169,7 +169,10 @@ export class GatewayStateDO implements DurableObject {
       }
       this.invalidateToolsCache();
     }
-    this.store.setSetting("auto_seeded_poll_connectors_v2", "1");
+    const finalIds = new Set(this.store.listConnectors().map((c) => c.id));
+    if (canonicalDefaults.every((d) => finalIds.has(d.channel))) {
+      this.store.setSetting("auto_seeded_poll_connectors_v2", "1");
+    }
   }
 
   private triggerAutoProbeEmptyPollConnectors(channels: string[]): void {
@@ -202,8 +205,8 @@ export class GatewayStateDO implements DurableObject {
     }
 
     const runProbes = (async () => {
-      // Wait briefly so local mcp-proxy (node + cbm) and Serena finish booting & pollers are parked
-      await new Promise((r) => setTimeout(r, 3_000));
+      // Short settle window so pollers are parked before dispatch (bridge only advertises ready channels)
+      await new Promise((r) => setTimeout(r, 500));
       setActivePollBroker(this.pollBroker);
       await Promise.all(
         candidates.map(async (connector) => {
