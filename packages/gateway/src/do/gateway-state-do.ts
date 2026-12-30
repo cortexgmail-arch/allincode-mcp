@@ -263,7 +263,7 @@ export class GatewayStateDO implements DurableObject {
       if (waitMs >= 5_000) {
         this.triggerAutoProbeEmptyPollConnectors(channels);
       }
-      const job = await this.pollBroker.waitForNext(channels, waitMs);
+      const job = await this.pollBroker.waitForNext(channels, waitMs, request.signal);
       if (!job) {
         return new Response(null, { status: 204 });
       }

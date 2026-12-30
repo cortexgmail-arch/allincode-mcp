@@ -164,4 +164,36 @@ describe("OutboundPollBroker & dedicated NODE_BRIDGE_TOKEN", () => {
     expect(firstThree).toEqual(["local-node", "local-cbm", "local-serena"]);
     await Promise.all(pending);
   });
+
+  it("evicts aborted pollers immediately and prefers the freshest waiter (LIFO)", async () => {
+    const broker = new OutboundPollBroker();
+    const abortedCtrl = new AbortController();
+    const oldWaiter = broker.waitForNext(["local-serena"], 5_000);
+    const deadWaiter = broker.waitForNext(["local-serena"], 5_000, abortedCtrl.signal);
+    const freshWaiter = broker.waitForNext(["local-serena"], 5_000);
+
+    abortedCtrl.abort();
+    expect(await deadWaiter).toBeNull();
+
+    const dispatchPromise = broker.dispatch(
+      "poll://local-serena",
+      { "content-type": "application/json" },
+      '{"method":"tools/list"}',
+      5_000
+    );
+
+    const got = await freshWaiter;
+    expect(got).not.toBeNull();
+    expect(got!.channel).toBe("local-serena");
+    broker.submitReply(got!.req_id, 200, { "content-type": "application/json" }, '{"ok":true}');
+    const res = await dispatchPromise;
+    expect(res.status).toBe(200);
+
+    // Dispatch a second request to wake oldWaiter cleanly so no timers dangle
+    const p2 = broker.dispatch("poll://local-serena", {}, '{"method":"ping"}', 5_000);
+    const gotOld = await oldWaiter;
+    expect(gotOld).not.toBeNull();
+    broker.submitReply(gotOld!.req_id, 200, { "content-type": "application/json" }, "{}");
+    await p2;
+  });
 });

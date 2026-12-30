@@ -504,6 +504,10 @@ async function probeSingleEndpoint(
   endpointUrl: string,
   authHeaders: Record<string, string>
 ): Promise<{ ok: true; tools: McpTool[] } | { ok: false; category: ProbeErrorCategory; detail: string }> {
+  const isPoll = isPollEndpointUrl(endpointUrl);
+  const probeTimeoutMs = isPoll ? 20_000 : TOOLS_LIST_TIMEOUT_MS;
+  const probeRetry: RetryPolicyOptions = { retryable: isPoll };
+
   const initResp = await sendUpstreamMcpRpc(
     endpointUrl,
     authHeaders,
@@ -513,14 +517,16 @@ async function probeSingleEndpoint(
       capabilities: {},
       clientInfo: { name: "allincode-mcp", version: "1.0.0" }
     },
-    TOOLS_LIST_TIMEOUT_MS
+    probeTimeoutMs,
+    null,
+    probeRetry
   );
   if (!initResp.ok) {
     return initResp;
   }
 
   // Send best-effort notifications/initialized for strict Streamable HTTP servers (e.g., Serena 2.1+)
-  if (!isPollEndpointUrl(endpointUrl)) {
+  if (!isPoll) {
     const notifHeaders: Record<string, string> = {
       ...authHeaders,
       "Content-Type": "application/json",
@@ -551,8 +557,9 @@ async function probeSingleEndpoint(
     authHeaders,
     "tools/list",
     {},
-    TOOLS_LIST_TIMEOUT_MS,
-    initResp.sessionId
+    probeTimeoutMs,
+    initResp.sessionId,
+    probeRetry
   );
   if (!listResp.ok) {
     return listResp;

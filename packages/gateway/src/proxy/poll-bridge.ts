@@ -102,8 +102,15 @@ export class OutboundPollBroker {
       };
       this.pendingByReqId.set(reqId, entry);
 
-      // Wake a parked poller watching this channel immediately
-      const waiterIdx = this.waiters.findIndex((w) => w.channels.has(channel));
+      // Wake the freshest parked poller (LIFO) watching this channel to avoid
+      // handing jobs to an older poller at the edge of its poll/network timeout.
+      let waiterIdx = -1;
+      for (let i = this.waiters.length - 1; i >= 0; i--) {
+        if (this.waiters[i]!.channels.has(channel)) {
+          waiterIdx = i;
+          break;
+        }
+      }
       if (waiterIdx !== -1) {
         const waiter = this.waiters.splice(waiterIdx, 1)[0]!;
         clearTimeout(waiter.timer);
@@ -119,7 +126,14 @@ export class OutboundPollBroker {
     });
   }
 
-  public waitForNext(channels: string[], waitMs = 20_000): Promise<PollDispatchPayload | null> {
+  public waitForNext(
+    channels: string[],
+    waitMs = 20_000,
+    signal?: AbortSignal
+  ): Promise<PollDispatchPayload | null> {
+    if (signal?.aborted) {
+      return Promise.resolve(null);
+    }
     const normalized = channels
       .map((c) => c.trim().toLowerCase())
       .filter((c) => c.length > 0);
@@ -145,15 +159,33 @@ export class OutboundPollBroker {
 
     const clampedWait = Math.min(Math.max(1000, waitMs), 25_000);
     return new Promise<PollDispatchPayload | null>((resolve) => {
+      let settled = false;
+      const finish = (payload: PollDispatchPayload | null): void => {
+        if (settled) return;
+        settled = true;
+        if (signal) {
+          signal.removeEventListener("abort", onAbort);
+        }
+        resolve(payload);
+      };
+      const onAbort = (): void => {
+        const idx = this.waiters.indexOf(waiter);
+        if (idx !== -1) this.waiters.splice(idx, 1);
+        clearTimeout(waiter.timer);
+        finish(null);
+      };
       const waiter: PollerWaiter = {
         channels: new Set(normalized),
-        resolve,
+        resolve: finish,
         timer: setTimeout(() => {
           const idx = this.waiters.indexOf(waiter);
           if (idx !== -1) this.waiters.splice(idx, 1);
-          resolve(null);
+          finish(null);
         }, clampedWait)
       };
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
       this.waiters.push(waiter);
     });
   }
