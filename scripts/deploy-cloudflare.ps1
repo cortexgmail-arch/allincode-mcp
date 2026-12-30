@@ -49,6 +49,78 @@ function ConvertFrom-SecureStringPlain {
     finally { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }
 }
 
+function Enable-WindowsSystemProxyForNode {
+    $env:NODE_USE_ENV_PROXY = '1'
+    if ([string]::IsNullOrWhiteSpace($env:NO_PROXY)) {
+        $env:NO_PROXY = '127.0.0.1,localhost,::1'
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:HTTPS_PROXY) -or -not [string]::IsNullOrWhiteSpace($env:https_proxy)) {
+        return
+    }
+    try {
+        $reg = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
+        if ($null -eq $reg -or [int]$reg.ProxyEnable -eq 0) { return }
+        $server = [string]$reg.ProxyServer
+        if ([string]::IsNullOrWhiteSpace($server)) { return }
+        $server = $server.Trim()
+        if ($server.Contains('=')) {
+            $httpsP = ''; $httpP = ''
+            foreach ($part in $server.Split(';')) {
+                $p = $part.Trim()
+                if ($p -match '^https=(.+)$') { $httpsP = $Matches[1].Trim() }
+                elseif ($p -match '^http=(.+)$') { $httpP = $Matches[1].Trim() }
+            }
+            $server = if ($httpsP) { $httpsP } else { $httpP }
+        }
+        if ([string]::IsNullOrWhiteSpace($server)) { return }
+        if ($server -notmatch '://') { $server = "http://$server" }
+        $env:HTTPS_PROXY = $server
+        $env:HTTP_PROXY = $server
+        Write-Host "  [NET] Using Windows System Proxy for Cloudflare CLI: $server"
+    } catch {
+        # Best-effort proxy detection
+    }
+}
+
+function Test-WranglerAuthenticated {
+    param([string]$WranglerJs)
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        for ($attempt = 1; $attempt -le 2; $attempt++) {
+            $out = & node.exe $WranglerJs whoami 2>&1
+            if ($LASTEXITCODE -eq 0 -and (($out | Out-String) -notmatch 'You are not authenticated')) {
+                return $true
+            }
+            if ($attempt -lt 2) { Start-Sleep -Seconds 2 }
+        }
+        return $false
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
+function Invoke-WranglerLoginWithRetry {
+    param([string]$WranglerJs)
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        for ($attempt = 1; $attempt -le 2; $attempt++) {
+            if ($attempt -gt 1) {
+                Write-Host "`n  [RETRY] Cloudflare OAuth login timed out or failed; retrying browser login (attempt $attempt/2)..."
+                Start-Sleep -Seconds 2
+            } else {
+                Write-Host "`nOpening Cloudflare browser login automatically (approve in browser)..."
+            }
+            & node.exe $WranglerJs login
+            if ($LASTEXITCODE -eq 0) { return }
+        }
+        throw 'wrangler login failed after 2 attempts.'
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
 function Put-WranglerSecretNoNewline {
     param(
         [string]$WranglerJs,
@@ -56,29 +128,38 @@ function Put-WranglerSecretNoNewline {
         [string]$SecretName,
         [string]$SecretValue
     )
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = 'node.exe'
-    $psi.Arguments = "`"$WranglerJs`" secret put $SecretName"
-    $psi.WorkingDirectory = $WorkingDir
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $psi.RedirectStandardInput = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
+    $delays = @(2, 5)
+    for ($attempt = 0; $attempt -le $delays.Count; $attempt++) {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = 'node.exe'
+        $psi.Arguments = "`"$WranglerJs`" secret put $SecretName"
+        $psi.WorkingDirectory = $WorkingDir
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
 
-    $proc = New-Object System.Diagnostics.Process
-    $proc.StartInfo = $psi
-    if (-not $proc.Start()) {
-        throw "Failed to start node.exe for wrangler secret put $SecretName"
-    }
-    $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($SecretValue)
-    $proc.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
-    $proc.StandardInput.BaseStream.Flush()
-    $proc.StandardInput.Close()
-    $stdout = $proc.StandardOutput.ReadToEnd()
-    $stderr = $proc.StandardError.ReadToEnd()
-    $proc.WaitForExit()
-    if ($proc.ExitCode -ne 0) {
+        $proc = New-Object System.Diagnostics.Process
+        $proc.StartInfo = $psi
+        if (-not $proc.Start()) {
+            throw "Failed to start node.exe for wrangler secret put $SecretName"
+        }
+        $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($SecretValue)
+        $proc.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+        $proc.StandardInput.BaseStream.Flush()
+        $proc.StandardInput.Close()
+        $stdout = $proc.StandardOutput.ReadToEnd()
+        $stderr = $proc.StandardError.ReadToEnd()
+        $proc.WaitForExit()
+        if ($proc.ExitCode -eq 0) {
+            return
+        }
+        if ($attempt -lt $delays.Count) {
+            Write-Host "  [RETRY] Secret upload '$SecretName' failed (attempt $($attempt + 1)); retrying in $($delays[$attempt])s..."
+            Start-Sleep -Seconds $delays[$attempt]
+            continue
+        }
         if ($stdout) { Write-Host $stdout }
         if ($stderr) { Write-Host $stderr }
         throw "Failed to upload secret '$SecretName' (exit $($proc.ExitCode))."
@@ -190,22 +271,20 @@ if ($DryRun) {
 
 Push-Location $GatewayDir
 try {
+    Enable-WindowsSystemProxyForNode
+
+    $wranglerJs = Join-Path $RepoRoot 'node_modules\wrangler\bin\wrangler.js'
+    if (-not (Test-Path -LiteralPath $wranglerJs)) {
+        throw "Wrangler not found at '$wranglerJs'. Run 'npm install' in the repo root first."
+    }
+
     if ($UseBrowserLogin) {
-        npx wrangler login
-        if ($LASTEXITCODE -ne 0) { throw 'wrangler login failed.' }
+        Invoke-WranglerLoginWithRetry -WranglerJs $wranglerJs
     } elseif ([string]::IsNullOrWhiteSpace($env:CLOUDFLARE_API_TOKEN)) {
-        Write-Host "`nHow to get your Cloudflare API Token & Account ID (takes ~30 seconds):"
-        Write-Host '  1. Open: https://dash.cloudflare.com/profile/api-tokens'
-        Write-Host '  2. Click "+ Create token" -> choose the "Edit Cloudflare Workers" template'
-        Write-Host '  3. Copy the generated API Token and your Account ID (from Workers & Pages sidebar or dashboard URL)'
-        Write-Host "`nPress Enter for browser OAuth login, or paste your API token below (input is masked):"
-        $secToken = Read-Host 'CLOUDFLARE_API_TOKEN' -AsSecureString
-        $plainToken = ConvertFrom-SecureStringPlain -Sec $secToken
-        if ([string]::IsNullOrWhiteSpace($plainToken)) {
-            npx wrangler login
-            if ($LASTEXITCODE -ne 0) { throw 'wrangler login failed.' }
+        if (Test-WranglerAuthenticated -WranglerJs $wranglerJs) {
+            Write-Host '  [OK] Already signed in to Cloudflare (reusing saved Wrangler session).'
         } else {
-            $env:CLOUDFLARE_API_TOKEN = $plainToken
+            Invoke-WranglerLoginWithRetry -WranglerJs $wranglerJs
         }
     }
 
@@ -214,17 +293,23 @@ try {
         $env:CLOUDFLARE_ACCOUNT_ID = Read-Host 'CLOUDFLARE_ACCOUNT_ID'
     }
 
-    $wranglerJs = Join-Path $RepoRoot 'node_modules\wrangler\bin\wrangler.js'
-    if (-not (Test-Path -LiteralPath $wranglerJs)) {
-        throw "Wrangler not found at '$wranglerJs'. Run 'npm install' in the repo root first."
-    }
-
     Write-Host "`n[1/2] Deploying Worker & GatewayStateDO SQLite migrations..."
+    $deployDelays = @(3, 6, 10)
+    $deployOut = @()
+    $deployExit = 1
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $deployOut = & node.exe $wranglerJs deploy 2>&1
-        $deployExit = $LASTEXITCODE
+        for ($attempt = 0; $attempt -le $deployDelays.Count; $attempt++) {
+            if ($attempt -gt 0) {
+                $waitSec = $deployDelays[$attempt - 1]
+                Write-Host "  [RETRY] wrangler deploy hit a transient error; retrying in ${waitSec}s (attempt $($attempt + 1)/$($deployDelays.Count + 1))..."
+                Start-Sleep -Seconds $waitSec
+            }
+            $deployOut = & node.exe $wranglerJs deploy 2>&1
+            $deployExit = $LASTEXITCODE
+            if ($deployExit -eq 0) { break }
+        }
     } finally {
         $ErrorActionPreference = $prevEap
     }
@@ -245,11 +330,20 @@ try {
     # Inspect existing secrets so redeploys never clobber MASTER_KEY or tokens
     $existingSecrets = New-Object 'System.Collections.Generic.HashSet[string]'
     if (-not $RotateSecrets) {
+        $listRaw = ''
+        $listExit = 1
+        $listDelays = @(2, 5)
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            $listRaw = (& node.exe $wranglerJs secret list --format json 2>$null | Out-String)
-            $listExit = $LASTEXITCODE
+            for ($attempt = 0; $attempt -le $listDelays.Count; $attempt++) {
+                if ($attempt -gt 0) {
+                    Start-Sleep -Seconds $listDelays[$attempt - 1]
+                }
+                $listRaw = (& node.exe $wranglerJs secret list --format json 2>$null | Out-String)
+                $listExit = $LASTEXITCODE
+                if ($listExit -eq 0 -and -not [string]::IsNullOrWhiteSpace($listRaw)) { break }
+            }
         } finally {
             $ErrorActionPreference = $prevEap
         }
@@ -368,16 +462,17 @@ try {
     Write-Host '  4. Inside Admin UI, copy your MCP Endpoint URL & OAuth Client ID / Secret (or MCP_CLIENT_TOKEN) into your AI client.'
     Write-Host '================================================================'
 
-    if (-not $NonInteractive -and [Environment]::UserInteractive) {
-        if ($trayExePath -and (Test-Path -LiteralPath $trayExePath)) {
-            $launchAns = Read-Host "`nLaunch AllInCodeTray.exe now? [Y/n]"
-            if ([string]::IsNullOrWhiteSpace($launchAns) -or $launchAns -match '^[Yy]') {
-                Start-Process -FilePath $trayExePath -WorkingDirectory $RepoRoot
-                Write-Host 'Launched AllInCodeTray.exe! Look for the blue "AI" icon in your Windows system tray.'
-            }
-        } else {
-            [void](Read-Host "`nPress Enter to close")
+    if ($trayExePath -and (Test-Path -LiteralPath $trayExePath)) {
+        $runningTray = Get-Process -Name 'AllInCodeTray' -ErrorAction SilentlyContinue
+        if ($runningTray) {
+            $runningTray | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 500
         }
+        Start-Process -FilePath $trayExePath -WorkingDirectory $RepoRoot
+        Write-Host "`nLaunched AllInCodeTray.exe automatically! Look for the blue `"AI`" icon in your Windows system tray."
+    }
+    if (-not $NonInteractive -and [Environment]::UserInteractive -and $generated.Count -gt 0) {
+        [void](Read-Host "`nSave the new credentials shown above, then press Enter to close")
     }
 } finally {
     Pop-Location
