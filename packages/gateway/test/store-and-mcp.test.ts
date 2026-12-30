@@ -28,15 +28,16 @@ function mcpPost(
 }
 
 describe("DO SQLite migrations & schema constraints", () => {
-  it("creates all 7 required tables (v2) and seeds default local_tool_policies idempotently", () => {
+  it("creates all 8 required tables (v3) and seeds default local_tool_policies idempotently", () => {
     const sql = new FakeSqlStorage();
     try {
       const v = runMigrations(sql, 1_000);
-      expect(v).toBe(2);
+      expect(v).toBe(3);
       expect(sql.listTables()).toEqual([
         "audit_logs",
         "connectors",
         "idempotency_cache",
+        "job_owners",
         "local_tool_policies",
         "offline_queue",
         "scratchpad",
@@ -74,7 +75,7 @@ describe("DO SQLite migrations & schema constraints", () => {
         auto_ai_detect: true,
         ai_locked: true
       });
-      expect(runMigrations(sql, 3_000)).toBe(2);
+      expect(runMigrations(sql, 3_000)).toBe(3);
       const afterRerun = store.listLocalToolPolicies().find((p) => p.tool_key === "cbm")!;
       expect(afterRerun.ai_locked).toBe(true);
 
@@ -170,7 +171,7 @@ describe("MCP Streamable HTTP gateway, scratchpad, idempotency & kill switch", (
         name: "allincode-mcp",
         version: "0.1.0"
       });
-      expect(initBody.result.capabilities.tools.listChanged).toBe(true);
+      expect(initBody.result.capabilities.tools.listChanged).toBe(false);
 
       // notifications/initialized -> 202 Accepted
       const notifResp = await worker.fetch(

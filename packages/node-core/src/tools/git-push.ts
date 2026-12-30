@@ -10,6 +10,8 @@ const execFileAsync = promisify(execFile);
 
 const SAFE_REMOTE_REGEX = /^[a-zA-Z0-9._-]+$/;
 const SAFE_BRANCH_REGEX = /^[a-zA-Z0-9._/-]+$/;
+const MAX_IDEMPOTENCY_ENTRIES = 500;
+const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 
 export interface GitPushInput {
   project_dir?: string;
@@ -35,6 +37,23 @@ export interface GitPushResult {
 export interface GitPushIdempotencyEntry {
   argsSha256: string;
   result: GitPushResult;
+  createdAt?: number;
+}
+
+function pruneIdempotencyMap(
+  cache: Map<string, GitPushIdempotencyEntry>,
+  now: number = Date.now()
+): void {
+  for (const [k, v] of cache.entries()) {
+    if (v.createdAt !== undefined && now - v.createdAt > IDEMPOTENCY_TTL_MS) {
+      cache.delete(k);
+    }
+  }
+  while (cache.size >= MAX_IDEMPOTENCY_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
 }
 
 function canonicalJson(value: unknown): string {
@@ -61,6 +80,8 @@ export function sanitizeGitOutput(raw: string): string {
     .replace(/(https?:\/\/)[^/@\s]+@/gi, "$1***@")
     .replace(/\b(ghp_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|glpat-[A-Za-z0-9_-]{10,})\b/g, "***REDACTED***")
     .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1***REDACTED***")
+    .replace(/(Authorization:\s*Basic\s+)[A-Za-z0-9+/=]{6,}/gi, "$1***REDACTED***")
+    .replace(/([?&](?:token|access_token)=)[^&\s]+/gi, "$1***REDACTED***")
     .trim()
     .slice(0, 4000);
 }
@@ -129,13 +150,17 @@ export async function gitPushSafe(options: {
 
   const existing = idempotencyCache.get(scopeKey);
   if (existing) {
-    if (existing.argsSha256 !== argsSha256) {
-      throw new GatewayError(
-        ERROR_CODES.IDEMPOTENCY_CONFLICT,
-        `request_id '${input.request_id}' was already used for git_push with different arguments.`
-      );
+    if (existing.createdAt !== undefined && Date.now() - existing.createdAt > IDEMPOTENCY_TTL_MS) {
+      idempotencyCache.delete(scopeKey);
+    } else {
+      if (existing.argsSha256 !== argsSha256) {
+        throw new GatewayError(
+          ERROR_CODES.IDEMPOTENCY_CONFLICT,
+          `request_id '${input.request_id}' was already used for git_push with different arguments.`
+        );
+      }
+      return { ...existing.result, replayed: true };
     }
-    return { ...existing.result, replayed: true };
   }
 
   const args = ["push"];
@@ -157,7 +182,12 @@ export async function gitPushSafe(options: {
       cwd: targetDir,
       timeout: 60_000,
       windowsHide: true,
-      maxBuffer: 2 * 1024 * 1024
+      maxBuffer: 2 * 1024 * 1024,
+      env: {
+        ...process.env,
+        GIT_TERMINAL_PROMPT: "0",
+        GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND || "ssh -o BatchMode=yes"
+      }
     });
     combinedOutput = sanitizeGitOutput(`${stdout}\n${stderr}`);
   } catch (err) {
@@ -178,6 +208,7 @@ export async function gitPushSafe(options: {
     replayed: false
   };
 
-  idempotencyCache.set(scopeKey, { argsSha256, result });
+  pruneIdempotencyMap(idempotencyCache);
+  idempotencyCache.set(scopeKey, { argsSha256, result, createdAt: Date.now() });
   return result;
 }

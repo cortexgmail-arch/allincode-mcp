@@ -36,6 +36,9 @@ export function extractPollChannel(endpointUrl: string): string {
   return u.hostname.toLowerCase();
 }
 
+export const MAX_QUEUED_PER_CHANNEL = 64;
+const NULL_BODY_STATUSES = new Set([101, 204, 304]);
+
 export class OutboundPollBroker {
   private readonly pendingByReqId = new Map<string, PendingRpc>();
   private readonly queuedByChannel = new Map<string, PendingRpc[]>();
@@ -50,15 +53,15 @@ export class OutboundPollBroker {
     const channel = extractPollChannel(endpointUrl);
     const reqId = `pr_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
 
-    // Strip hop-by-hop / auth headers; only forward MCP protocol headers
+    // Strip hop-by-hop / auth headers; only forward safe MCP protocol headers
+    // (never forward remote Mcp-Session-Id to local poll bridge)
     const fwdHeaders: Record<string, string> = {};
     for (const [k, v] of Object.entries(headers)) {
       const lower = k.toLowerCase();
       if (
         lower === "content-type" ||
         lower === "accept" ||
-        lower === "mcp-protocol-version" ||
-        lower === "mcp-session-id"
+        lower === "mcp-protocol-version"
       ) {
         fwdHeaders[k] = v;
       }
@@ -71,6 +74,15 @@ export class OutboundPollBroker {
       headers: fwdHeaders,
       body
     };
+
+    // Enforce bounded queue depth per channel when no poller is currently parked
+    const existingQueue = this.queuedByChannel.get(channel);
+    const hasWaiter = this.waiters.some((w) => w.channels.has(channel));
+    if (!hasWaiter && existingQueue && existingQueue.length >= MAX_QUEUED_PER_CHANNEL) {
+      return Promise.reject(
+        new Error(`Outbound poll queue full for channel '${channel}' (limit ${MAX_QUEUED_PER_CHANNEL}).`)
+      );
+    }
 
     return new Promise<Response>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -99,7 +111,7 @@ export class OutboundPollBroker {
         return;
       }
 
-      // Otherwise queue briefly until a poller reconnects
+      // Otherwise queue briefly until a poller reconnects (bounded by MAX_QUEUED_PER_CHANNEL)
       const q = this.queuedByChannel.get(channel) ?? [];
       q.push(entry);
       this.queuedByChannel.set(channel, q);
@@ -154,7 +166,8 @@ export class OutboundPollBroker {
     for (const [k, v] of Object.entries(headers)) {
       if (typeof v === "string") respHeaders.set(k, v);
     }
-    entry.resolve(new Response(body, { status, headers: respHeaders }));
+    const respBody = NULL_BODY_STATUSES.has(status) ? null : body;
+    entry.resolve(new Response(respBody, { status, headers: respHeaders }));
     return true;
   }
 

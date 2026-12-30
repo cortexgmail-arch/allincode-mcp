@@ -24,7 +24,17 @@ export default {
 
     // 2b. Outbound HTTPS-443 Long-Poll Node Bridge (/node-poll/next, /node-poll/reply)
     if (url.pathname === "/node-poll/next" || url.pathname === "/node-poll/reply") {
-      const ok = await verifyBearerToken(request.headers.get("Authorization"), env.MCP_CLIENT_TOKEN);
+      const authHeader = request.headers.get("Authorization");
+      const dedicatedBridgeToken = env.NODE_BRIDGE_TOKEN?.trim();
+      let ok = false;
+      if (dedicatedBridgeToken) {
+        ok = await verifyBearerToken(authHeader, dedicatedBridgeToken);
+      } else {
+        console.warn(
+          "[allincode] DEPRECATION: NODE_BRIDGE_TOKEN is unset; /node-poll/* is falling back to MCP_CLIENT_TOKEN. Set NODE_BRIDGE_TOKEN to isolate bridge auth."
+        );
+        ok = await verifyBearerToken(authHeader, env.MCP_CLIENT_TOKEN);
+      }
       if (!ok) {
         if (request.body && !request.bodyUsed) {
           await request.arrayBuffer().catch(() => {});

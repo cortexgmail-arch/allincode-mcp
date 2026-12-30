@@ -1,7 +1,7 @@
 # Phase 0 Toolchain Inspection & Live Smoke-Test Report
 
 **Date:** 2026-12-29  
-**Workspace:** `C:\Projects\AgentWorkspace\AllInCode-MCP`  
+**Workspace:** `<REPO_ROOT>`  
 **Scope:** Phase 0 only (git hygiene, binary/doc inspection, `mcp-proxy` + CBM loopback wiring, live MCP smoke test). No Cloudflare Worker, Durable Object SQLite, or `node-core-mcp` code created.
 
 ---
@@ -9,7 +9,7 @@
 ## 1. Git Hygiene
 
 - Initialized Git repository (`git init`).
-- Created [.gitignore](file:///C:/Projects/AgentWorkspace/AllInCode-MCP/.gitignore) ignoring:
+- Created [.gitignore](../.gitignore) ignoring:
   - `tools/`
   - `node_modules/`, `dist/`, `coverage/`
   - `.wrangler/`, `.dev.vars`, `.env*`
@@ -44,14 +44,14 @@
 
 | Tool | Version | Resolved Path |
 | --- | --- | --- |
-| `rg` (ripgrep) | `15.2.0 (rev e89fff89ac)` (`+pcre2`, PCRE2 10.45 w/ JIT, runtime AVX2) | `C:\Users\M\bin\rg.exe` |
-| `fd` | `10.5.0` | `C:\Users\M\bin\fd.exe` |
-| `node` | `v24.18.1` | `C:\Program Files\nodejs\node.exe` |
-| `npm` | `12.0.2` | `C:\Program Files\nodejs\npm.ps1` |
-| `python` | `Python 3.14.5` | `C:\msys64\ucrt64\bin\python.exe` (MSYS2 UCRT64 shadows Windows `py`) |
-| `py` | `Python 3.14.6` | `C:\Windows\py.exe` |
-| `git` | `2.55.0.windows.3` | `C:\Program Files\Git\cmd\git.exe` |
-| `cloudflared` (system) | `2026.12.0 (built 2026-12-03T06:32 UTC)` | `C:\Program Files (x86)\cloudflared\cloudflared.exe` |
+| `rg` (ripgrep) | `15.2.0 (rev e89fff89ac)` (`+pcre2`, PCRE2 10.45 w/ JIT, runtime AVX2) | `<USER_BIN>/rg.exe` |
+| `fd` | `10.5.0` | `<USER_BIN>/fd.exe` |
+| `node` | `v24.18.1` | `<NODE_BIN>` |
+| `npm` | `12.0.2` | `<NPM_BIN>` |
+| `python` | `Python 3.14.5` | `<PYTHON_BIN>` (MSYS2 UCRT64 shadows Windows `py`) |
+| `py` | `Python 3.14.6` | `<PY_LAUNCHER>` |
+| `git` | `2.55.0.windows.3` | `<GIT_BIN>` |
+| `cloudflared` (system) | `2026.12.0 (built 2026-12-03T06:32 UTC)` | `<SYSTEM_CLOUDFLARED>` |
 | `ast-grep` / `sg` | Not on `PATH` | Use `tools/bin/ast-grep.exe` |
 
 ---
@@ -61,7 +61,7 @@
 Source-verified against `tools/repos/mcp-proxy/docs/CONFIGURATION.md`, `docs/USAGE.md`, `config.go`, `http.go`, `client.go`, and live HTTP calls.
 
 ### Local Wiring Config
-- Path: [configs/mcp-proxy.local.json](file:///C:/Projects/AgentWorkspace/AllInCode-MCP/configs/mcp-proxy.local.json)
+- Path: [configs/mcp-proxy.local.json](../configs/mcp-proxy.local.json)
 - Bind address: `127.0.0.1:8787` (strictly loopback; never `0.0.0.0` or `:8787`)
 - `baseURL`: `http://127.0.0.1:8787`
 - `type`: `streamable-http` (default in v1.8.0)
@@ -94,9 +94,9 @@ Source-verified against `tools/repos/mcp-proxy/docs/CONFIGURATION.md`, `docs/USA
 
 ### Live Smoke-Test Results
 
-Script: [scripts/phase0-smoke-test.ps1](file:///C:/Projects/AgentWorkspace/AllInCode-MCP/scripts/phase0-smoke-test.ps1) (Windows PowerShell 5.1 compatible).
+Script: [scripts/phase0-smoke-test.ps1](../scripts/phase0-smoke-test.ps1) (Windows PowerShell 5.1 compatible).
 
-Because an unrelated local `python.exe` (PID `10620`) was already listening on `127.0.0.1:8787` (see Section 5), the live smoke tests ran via `-Port 8788` (using a temporary config copy in `$env:TEMP`, cleaned up automatically on exit):
+Because an unrelated local `python.exe` was already listening on `127.0.0.1:8787` (see Section 5), the live smoke tests ran via `-Port 8788` (using a temporary config copy in `$env:TEMP`, cleaned up automatically on exit):
 
 | Metric | Run 1 (Cold) | Run 2 (Warm) |
 | --- | --- | --- |
@@ -152,7 +152,7 @@ All 17 tools returned by `tools/list` in a single page through `mcp-proxy` (zero
 ## 5. Windows-Specific Quirks & Phase 3 Action Items
 
 1. **Port `127.0.0.1:8787` Already Occupied on This Host:**
-   - `Get-NetTCPConnection -LocalPort 8787` showed an existing `python.exe` (PID `10620`, `C:\msys64\ucrt64\bin\python.exe`) bound to `127.0.0.1:8787`. It was **not** probed or terminated.
+   - `Get-NetTCPConnection -LocalPort 8787` showed an existing `python.exe` (`<PYTHON_BIN>`) bound to `127.0.0.1:8787`. It was **not** probed or terminated.
    - `configs/mcp-proxy.local.json` remains set strictly to `127.0.0.1:8787` per spec; `scripts/phase0-smoke-test.ps1` now fails fast via a `TcpListener` check if the port is occupied and accepts `-Port <free-port>` (e.g. `-Port 8788`) to test on a free loopback port without touching the base config.
    - **Phase 3:** Confirm which process owns `8787` (or standardize the tunnel origin port to an unused port such as `8788`/`8790`).
 2. **Consistent 23–28 s CBM Startup Latency:**
@@ -165,7 +165,7 @@ All 17 tools returned by `tools/list` in a single page through `mcp-proxy` (zero
    - First-ever execution of `tools/bin/ast-grep.exe --version` stalled briefly (~20+ s combined with `sg.exe`, consistent with Windows Defender scanning new unsigned binaries); subsequent warm runs complete in **`95–151 ms`**. No Defender false-positive quarantine occurred.
    - Always invoke `tools/bin/ast-grep.exe`, never `sg.exe` (deprecation warning on stderr).
 5. **Spaces in Workspace Path & Relative Paths:**
-   - `C:\Projects\AgentWorkspace\AllInCode-MCP` contains spaces. In PowerShell `Start-Process -ArgumentList`, config paths must be explicitly quoted (`"`"$EffectiveConfigPath`""`).
+   - `<REPO_ROOT>` paths may contain spaces. In PowerShell `Start-Process -ArgumentList`, config paths must be explicitly quoted (`"`"$EffectiveConfigPath`""`).
    - Forward-slash relative `"command": "tools/bin/codebase-memory-mcp.exe"` resolves cleanly via Go `os/exec` on Windows when `mcp-proxy.exe` is started with `WorkingDirectory` set to the repo root.
 6. **Binary Resolution & Duplicate Tools on `PATH`:**
    - `ast-grep` is not on `PATH` — `node-core-mcp` should resolve `tools/bin/ast-grep.exe` (with `PATH` fallback for Linux/VPS).

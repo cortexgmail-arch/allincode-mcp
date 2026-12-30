@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 
@@ -80,8 +81,47 @@ export function resolveCbmExecutable(workspaceRoot: string): string {
   return "codebase-memory-mcp";
 }
 
-export function resolveRipgrepExecutable(): string {
+export function resolveRipgrepExecutable(workspaceRoot?: string): string {
+  if (workspaceRoot) {
+    const localBin = path.join(
+      workspaceRoot,
+      "tools",
+      "bin",
+      process.platform === "win32" ? "rg.exe" : "rg"
+    );
+    if (fs.existsSync(localBin)) {
+      return localBin;
+    }
+  }
   return "rg";
+}
+
+export function resolveUvExecutable(workspaceRoot?: string): string {
+  if (workspaceRoot) {
+    const localBin = path.join(
+      workspaceRoot,
+      "tools",
+      "bin",
+      process.platform === "win32" ? "uv.exe" : "uv"
+    );
+    if (fs.existsSync(localBin)) {
+      return localBin;
+    }
+  }
+  return "uv";
+}
+
+export function resolveSerenaExecutable(): string {
+  const localBin = path.join(
+    os.homedir(),
+    ".local",
+    "bin",
+    process.platform === "win32" ? "serena.exe" : "serena"
+  );
+  if (fs.existsSync(localBin)) {
+    return localBin;
+  }
+  return "serena";
 }
 
 export interface DockerBackend {
@@ -91,36 +131,66 @@ export interface DockerBackend {
   wslSudo?: boolean;
 }
 
+async function discoverWslDistros(): Promise<string[]> {
+  const explicit = process.env.WSL_DOCKER_DISTRO?.trim();
+  if (explicit) {
+    return [explicit];
+  }
+  try {
+    const { stdout } = await execFileAsync("wsl.exe", ["-l", "-q"], {
+      timeout: 2500,
+      windowsHide: true,
+      maxBuffer: 64 * 1024,
+      encoding: "utf8"
+    });
+    const distros = stdout
+      .replace(/\0/g, "")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(
+        (line) =>
+          line.length > 0 &&
+          line.toLowerCase() !== "docker-desktop" &&
+          line.toLowerCase() !== "docker-desktop-data"
+      );
+    return distros.length > 0 ? distros : ["Ubuntu"];
+  } catch {
+    return ["Ubuntu"];
+  }
+}
+
 export async function detectDockerBackend(): Promise<DockerBackend> {
+  // Discover WSL distros BEFORE spawning the native docker probe so Promise.any()
+  // attaches rejection handlers synchronously (avoids unhandled ENOENT rejections).
+  const distros = process.platform === "win32" ? await discoverWslDistros() : [];
+  const controller = new AbortController();
   const probes: Array<Promise<DockerBackend>> = [
     execFileAsync("docker", ["info", "--format", "{{.ServerVersion}}"], {
       timeout: 2500,
       windowsHide: true,
-      maxBuffer: 64 * 1024
+      maxBuffer: 64 * 1024,
+      signal: controller.signal
     }).then(() => ({ available: true, mode: "native" as const }))
   ];
 
-  // On Windows, probe WSL2 Docker in parallel (direct user + non-interactive `sudo -n`).
+  // On Windows, probe discovered WSL2 distros (direct user + non-interactive `sudo -n`).
   // Avoid `wsl -u root` because systemd-enabled WSL2 distros can stall 15s+ starting user@0.service.
-  if (process.platform === "win32") {
-    const candidates: Array<{ distro: string; sudo: boolean }> = [
-      { distro: "Ubuntu", sudo: false },
-      { distro: "Ubuntu", sudo: true }
-    ];
-    for (const candidate of candidates) {
-      const dockerCmd = candidate.sudo
+  for (const distro of distros.slice(0, 4)) {
+    for (const sudo of [false, true]) {
+      const dockerCmd = sudo
         ? ["sudo", "-n", "docker", "info", "--format", "{{.ServerVersion}}"]
         : ["docker", "info", "--format", "{{.ServerVersion}}"];
       probes.push(
-        execFileAsync("wsl.exe", ["-d", candidate.distro, "--", ...dockerCmd], {
+        execFileAsync("wsl.exe", ["-d", distro, "--", ...dockerCmd], {
           timeout: 3500,
           windowsHide: true,
-          maxBuffer: 64 * 1024
+          maxBuffer: 64 * 1024,
+          signal: controller.signal
         }).then(() => ({
           available: true,
           mode: "wsl" as const,
-          wslDistro: candidate.distro,
-          ...(candidate.sudo ? { wslSudo: true } : {})
+          wslDistro: distro,
+          ...(sudo ? { wslSudo: true } : {})
         }))
       );
     }
@@ -130,6 +200,8 @@ export async function detectDockerBackend(): Promise<DockerBackend> {
     return await Promise.any(probes);
   } catch {
     return { available: false, mode: "none" };
+  } finally {
+    controller.abort();
   }
 }
 
@@ -141,14 +213,17 @@ export async function isDockerDaemonAvailable(): Promise<boolean> {
 export async function detectHostCapabilities(workspaceRoot: string): Promise<HostCapabilities> {
   const astGrepExe = resolveAstGrepExecutable(workspaceRoot);
   const cbmExe = resolveCbmExecutable(workspaceRoot);
+  const rgExe = resolveRipgrepExecutable(workspaceRoot);
+  const uvExe = resolveUvExecutable(workspaceRoot);
+  const serenaExe = resolveSerenaExecutable();
 
   const [docker, rg, ast_grep, codebase_memory_mcp, uv, serena] = await Promise.all([
     isDockerDaemonAvailable(),
-    probeExecutable(resolveRipgrepExecutable(), ["--version"]),
+    probeExecutable(rgExe, ["--version"]),
     probeExecutable(astGrepExe, ["--version"]),
     probeExecutable(cbmExe, ["--version"]),
-    probeExecutable("uv", ["--version"]),
-    probeExecutable("serena", ["--version"])
+    probeExecutable(uvExe, ["--version"]),
+    probeExecutable(serenaExe, ["--version"])
   ]);
 
   return {

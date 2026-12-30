@@ -1,7 +1,7 @@
 # Phase 4 Full-Stack Live E2E & Report
 
 **Date:** 2026-12-29  
-**Workspace:** `C:\Projects\AgentWorkspace\AllInCode-MCP`  
+**Workspace:** `<REPO_ROOT>`  
 **Scope:** Async job runner (`job_run`, `job_logs`, `job_stop`), unified `verify_project`, DO SQLite `v2` `offline_queue` + `queue_status`/`queue_drain`/auto-drain, Windows & Linux `cloudflared` Zero Trust setup scripts + reference ingress YAML, unit tests, and live two-hop full-stack E2E verification (`wrangler dev` ↔ `mcp-proxy` ↔ `node-core` + `cbm`). No `DockerRuntime` spawning or host `git_push` implemented (Phase 5).
 
 ---
@@ -10,14 +10,14 @@
 
 | Tool | Status | Version / Path |
 | --- | --- | --- |
-| `node` | Installed | `v24.18.1` (`C:\Program Files\nodejs\node.exe`) |
+| `node` | Installed | `v24.18.1` (`<NODE_BIN>`) |
 | `ruff` | Installed | `ruff 0.16.8` |
 | `ty` | Installed | `ty 1.5.0 (0942e1bcb 2026-12-17)` |
 | `mypy` | Not installed | `verify_project` uses `ty` primary, `mypy` fallback |
 | `pytest` | Installed | `pytest 9.1.1` |
 | `uv` | Installed | `uv 0.12.10` |
 | `cargo` | Not installed | `verify_project` skips Rust gates cleanly with reason |
-| `serena` | Installed | `Serena 2.1.0` (`C:\Users\M\.local\bin\serena.exe`) |
+| `serena` | Installed | `Serena 2.1.0` (`<USER_LOCAL>/serena.exe`) |
 | `rg` | Installed | `ripgrep 15.2.0` |
 | `ast-grep` | Installed | `0.51.4` (`tools/bin/ast-grep.exe`) |
 | `mcp-proxy` | Installed | `1.8.0` (`tools/bin/mcp-proxy.exe`) |
@@ -68,9 +68,9 @@ Chain tested end-to-end on real `workerd` (Cloudflare Durable Object SQLite) + `
   - `packages/node-core/test/jobs-and-verify.test.ts` (5 tests: fast `job_run`, replay/`IDEMPOTENCY_CONFLICT`, path jail, async `job_logs` byte-offset streaming + `job_stop` process-tree kill, real Python `ruff`/`ty`/`pytest` fail + pass, missing `cargo` graceful skip, `pytest_target` path-jail check).
   - `packages/gateway/test/offline-queue.test.ts` (1 test: sync `fs_read` fails fast with `NODE_OFFLINE`, async `job_run(queue_if_offline: true)` buffers in `offline_queue`, TTL expiry, `queue_drain`, and `POST /api/connectors/:id/test` auto-drain).
 - Tunnel artifacts (zero hardcoded secrets, all target strictly `http://127.0.0.1:8788`):
-  - [setup-tunnel-windows.ps1](file:///C:/Projects/AgentWorkspace/AllInCode-MCP/scripts/setup-tunnel-windows.ps1) — PS 5.1 parse `0` errors; `-DryRun` exit **`0`**.
-  - [setup-tunnel-linux.sh](file:///C:/Projects/AgentWorkspace/AllInCode-MCP/scripts/setup-tunnel-linux.sh) — `bash -n` exit **`0`**; `--dry-run` exit **`0`**.
-  - [cloudflared.example.yml](file:///C:/Projects/AgentWorkspace/AllInCode-MCP/configs/cloudflared.example.yml) — catch-all `http_status:404`.
+  - [setup-tunnel-windows.ps1](../scripts/setup-tunnel-windows.ps1) — PS 5.1 parse `0` errors; `-DryRun` exit **`0`**.
+  - [setup-tunnel-linux.sh](../scripts/setup-tunnel-linux.sh) — `bash -n` exit **`0`**; `--dry-run` exit **`0`**.
+  - [cloudflared.example.yml](../configs/cloudflared.example.yml) — catch-all `http_status:404`.
 
 ---
 

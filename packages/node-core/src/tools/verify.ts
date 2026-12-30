@@ -341,7 +341,7 @@ async function executeVerifyGates(
     const pytestArgs = ["-q", "--tb=short"];
     if (input.pytest_target && input.pytest_target.trim().length > 0) {
       // Jail pytest_target inside WORKSPACE_ROOT before execution
-      const safeTarget = resolveJailedPath(workspaceRoot, path.join(targetDir, input.pytest_target.trim()), {
+      const safeTarget = resolveJailedPath(workspaceRoot, path.resolve(targetDir, input.pytest_target.trim()), {
         allowRoot: false
       });
       pytestArgs.push(path.relative(targetDir, safeTarget));
@@ -440,7 +440,7 @@ export async function verifyProject(
   workspaceRoot: string,
   input: VerifyProjectInput = {}
 ): Promise<VerifyProjectResult> {
-  const waitSeconds = Math.min(Math.max(0, input.wait_seconds ?? 20), 20);
+  const waitSeconds = Math.min(Math.max(0, input.wait_seconds ?? 15), 20);
 
   if (input.verify_id) {
     const existing = activeVerifyJobs.get(input.verify_id);
@@ -483,8 +483,12 @@ export async function verifyProject(
   const stack = detectStack(targetDir, input.stack ?? "auto");
 
   if (activeVerifyJobs.size >= MAX_VERIFY_HISTORY) {
-    const oldestKey = activeVerifyJobs.keys().next().value;
-    if (oldestKey) activeVerifyJobs.delete(oldestKey);
+    for (const [k, rec] of activeVerifyJobs.entries()) {
+      if (rec.result !== null || rec.error !== null) {
+        activeVerifyJobs.delete(k);
+        if (activeVerifyJobs.size < MAX_VERIFY_HISTORY) break;
+      }
+    }
   }
 
   const verifyId = `ver_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;

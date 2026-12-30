@@ -4,17 +4,27 @@
  * Runs 4 concurrent outbound HTTPS pollers against the Cloudflare Worker
  * (`/node-poll/next` & `/node-poll/reply`) and forwards JSON-RPC requests
  * to local MCP servers (`node-core`, `cbm`, `serena`) with automatic
- * `Mcp-Session-Id` handshake caching.
+ * `Mcp-Session-Id` handshake caching, deduplicated session init, and timeouts.
  */
 
 const GATEWAY_BASE = (process.env.GATEWAY_URL || "").replace(/\/+$/, "");
-const CLIENT_TOKEN = (process.env.MCP_CLIENT_TOKEN || "").trim();
+const DEDICATED_BRIDGE_TOKEN = (process.env.NODE_BRIDGE_TOKEN || "").trim();
+const LEGACY_CLIENT_TOKEN = (process.env.MCP_CLIENT_TOKEN || "").trim();
+const BRIDGE_TOKEN = DEDICATED_BRIDGE_TOKEN || LEGACY_CLIENT_TOKEN;
+const LOCAL_PROXY_AUTH_TOKEN = (process.env.LOCAL_PROXY_AUTH_TOKEN || "").trim();
 const POLL_WORKERS = Number.parseInt(process.env.POLL_WORKERS || "4", 10) || 4;
 const WAIT_MS = Number.parseInt(process.env.POLL_WAIT_MS || "20000", 10) || 20000;
+const LOCAL_TIMEOUT_MS = Number.parseInt(process.env.POLL_LOCAL_TIMEOUT_MS || "20000", 10) || 20000;
+const REPLY_TIMEOUT_MS = 10_000;
 
-if (!GATEWAY_BASE || !CLIENT_TOKEN) {
-  console.error("Missing GATEWAY_URL or MCP_CLIENT_TOKEN env var.");
+if (!GATEWAY_BASE || !BRIDGE_TOKEN) {
+  console.error("Missing GATEWAY_URL or NODE_BRIDGE_TOKEN (or legacy MCP_CLIENT_TOKEN) env var.");
   process.exit(1);
+}
+if (!DEDICATED_BRIDGE_TOKEN && LEGACY_CLIENT_TOKEN) {
+  console.warn(
+    "[allincode-poll-bridge] DEPRECATION: NODE_BRIDGE_TOKEN is unset; falling back to MCP_CLIENT_TOKEN."
+  );
 }
 
 // Channel -> local HTTP MCP endpoint map
@@ -24,53 +34,104 @@ const CHANNELS = {
   "local-serena": process.env.LOCAL_SERENA_URL || "http://127.0.0.1:8791/mcp"
 };
 
+const PROXY_CHANNELS = new Set(["local-node", "local-cbm"]);
+const STRIPPED_INCOMING_HEADERS = new Set([
+  "mcp-session-id",
+  "authorization",
+  "host",
+  "content-length"
+]);
+
+function buildLocalAuthHeaders(channel) {
+  if (LOCAL_PROXY_AUTH_TOKEN && PROXY_CHANNELS.has(channel)) {
+    return { authorization: `Bearer ${LOCAL_PROXY_AUTH_TOKEN}` };
+  }
+  return {};
+}
+
+function normalizeIncomingHeaders(rawHeaders) {
+  const out = {};
+  if (rawHeaders && typeof rawHeaders === "object") {
+    for (const [k, v] of Object.entries(rawHeaders)) {
+      if (typeof v !== "string") continue;
+      const lower = k.toLowerCase();
+      if (STRIPPED_INCOMING_HEADERS.has(lower)) continue;
+      out[lower] = v;
+    }
+  }
+  return out;
+}
+
 const channelNames = Object.keys(CHANNELS);
 const sessionCache = new Map(); // channel -> Mcp-Session-Id
+const sessionInitInFlight = new Map(); // channel -> Promise<string | null>
 
 async function ensureLocalSession(channel, targetUrl) {
   const cached = sessionCache.get(channel);
   if (cached) return cached;
 
-  const initResp = await fetch(targetUrl, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json, text/event-stream",
-      "MCP-Protocol-Version": "2025-11-25"
-    },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: `init_${Date.now()}`,
-      method: "initialize",
-      params: {
-        protocolVersion: "2025-11-25",
-        capabilities: {},
-        clientInfo: { name: "allincode-poll-bridge", version: "0.1.0" }
-      }
-    })
-  });
+  const existingPromise = sessionInitInFlight.get(channel);
+  if (existingPromise) return existingPromise;
 
-  const sid = initResp.headers.get("mcp-session-id") || initResp.headers.get("Mcp-Session-Id");
-  await initResp.text().catch(() => "");
-  if (sid) {
-    sessionCache.set(channel, sid);
-    // Send notifications/initialized (required by strict Streamable HTTP servers like Serena)
-    await fetch(targetUrl, {
+  const initPromise = (async () => {
+    const initResp = await fetch(targetUrl, {
       method: "POST",
+      signal: AbortSignal.timeout(15_000),
       headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json, text/event-stream",
-        "MCP-Protocol-Version": "2025-11-25",
-        "Mcp-Session-Id": sid
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        "mcp-protocol-version": "2025-11-25",
+        ...buildLocalAuthHeaders(channel)
       },
       body: JSON.stringify({
         jsonrpc: "2.0",
-        method: "notifications/initialized",
-        params: {}
+        id: `init_${Date.now()}`,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-11-25",
+          capabilities: {},
+          clientInfo: { name: "allincode-poll-bridge", version: "0.1.0" }
+        }
       })
-    }).catch(() => {});
+    });
+
+    const sid = initResp.headers.get("mcp-session-id");
+    await initResp.text().catch(() => "");
+    if (!initResp.ok) {
+      throw new Error(`Local initialize failed for '${channel}' with HTTP ${initResp.status}.`);
+    }
+
+    if (sid) {
+      sessionCache.set(channel, sid);
+      // Send notifications/initialized (required by strict Streamable HTTP servers like Serena)
+      await fetch(targetUrl, {
+        method: "POST",
+        signal: AbortSignal.timeout(5_000),
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          "mcp-protocol-version": "2025-11-25",
+          "mcp-session-id": sid,
+          ...buildLocalAuthHeaders(channel)
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/initialized",
+          params: {}
+        })
+      }).catch(() => {});
+    }
+    return sid || null;
+  })();
+
+  sessionInitInFlight.set(channel, initPromise);
+  try {
+    return await initPromise;
+  } finally {
+    if (sessionInitInFlight.get(channel) === initPromise) {
+      sessionInitInFlight.delete(channel);
+    }
   }
-  return sid || null;
 }
 
 async function forwardToLocal(job) {
@@ -93,24 +154,27 @@ async function forwardToLocal(job) {
 
   const makeHeaders = (sid) => {
     const h = {
-      "Content-Type": "application/json",
-      Accept: "application/json, text/event-stream",
-      "MCP-Protocol-Version": "2025-11-25",
-      ...(job.headers || {})
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+      "mcp-protocol-version": "2025-11-25",
+      ...normalizeIncomingHeaders(job.headers),
+      ...buildLocalAuthHeaders(job.channel)
     };
     if (sid && !isInitialize) {
-      h["Mcp-Session-Id"] = sid;
+      h["mcp-session-id"] = sid;
     }
     return h;
   };
 
   let sid = null;
   if (!isInitialize) {
-    sid = job.headers?.["Mcp-Session-Id"] || job.headers?.["mcp-session-id"] || (await ensureLocalSession(job.channel, targetUrl));
+    // Always use the bridge-local session ID (never leak remote client mcp-session-id)
+    sid = await ensureLocalSession(job.channel, targetUrl);
   }
 
   let resp = await fetch(targetUrl, {
     method: "POST",
+    signal: AbortSignal.timeout(LOCAL_TIMEOUT_MS),
     headers: makeHeaders(sid),
     body: job.body
   });
@@ -119,13 +183,12 @@ async function forwardToLocal(job) {
   if (!isInitialize && (resp.status === 400 || resp.status === 404)) {
     sessionCache.delete(job.channel);
     const freshSid = await ensureLocalSession(job.channel, targetUrl);
-    if (freshSid) {
-      resp = await fetch(targetUrl, {
-        method: "POST",
-        headers: makeHeaders(freshSid),
-        body: job.body
-      });
-    }
+    resp = await fetch(targetUrl, {
+      method: "POST",
+      signal: AbortSignal.timeout(LOCAL_TIMEOUT_MS),
+      headers: makeHeaders(freshSid),
+      body: job.body
+    });
   }
 
   const respText = await resp.text();
@@ -134,10 +197,45 @@ async function forwardToLocal(job) {
   if (ct) outHeaders["content-type"] = ct;
   const newSid = resp.headers.get("mcp-session-id");
   if (newSid) {
-    outHeaders["Mcp-Session-Id"] = newSid;
+    outHeaders["mcp-session-id"] = newSid;
     sessionCache.set(job.channel, newSid);
   }
   return { status: resp.status, headers: outHeaders, body: respText };
+}
+
+async function submitReplyWithRetry(reqId, result) {
+  const payload = JSON.stringify({
+    req_id: reqId,
+    status: result.status,
+    headers: result.headers,
+    body: result.body
+  });
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const resp = await fetch(`${GATEWAY_BASE}/node-poll/reply`, {
+        method: "POST",
+        signal: AbortSignal.timeout(REPLY_TIMEOUT_MS),
+        headers: {
+          authorization: `Bearer ${BRIDGE_TOKEN}`,
+          "content-type": "application/json"
+        },
+        body: payload
+      });
+      if (resp.ok || (resp.status >= 400 && resp.status < 500)) {
+        return;
+      }
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    } catch (err) {
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 250));
+      } else {
+        console.error(`[allincode-poll-bridge] reply failed for ${reqId}:`, err?.message || err);
+      }
+    }
+  }
 }
 
 async function pollLoop(workerId) {
@@ -146,9 +244,10 @@ async function pollLoop(workerId) {
     try {
       const res = await fetch(`${GATEWAY_BASE}/node-poll/next`, {
         method: "POST",
+        signal: AbortSignal.timeout(WAIT_MS + 10_000),
         headers: {
-          Authorization: `Bearer ${CLIENT_TOKEN}`,
-          "Content-Type": "application/json"
+          authorization: `Bearer ${BRIDGE_TOKEN}`,
+          "content-type": "application/json"
         },
         body: JSON.stringify({ channels: channelNames, wait_ms: WAIT_MS })
       });
@@ -178,19 +277,7 @@ async function pollLoop(workerId) {
         };
       }
 
-      await fetch(`${GATEWAY_BASE}/node-poll/reply`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${CLIENT_TOKEN}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          req_id: job.req_id,
-          status: result.status,
-          headers: result.headers,
-          body: result.body
-        })
-      });
+      await submitReplyWithRetry(job.req_id, result);
     } catch (err) {
       console.error(`[poller-${workerId}] loop error:`, err?.message || err);
       await new Promise((r) => setTimeout(r, backoffMs));

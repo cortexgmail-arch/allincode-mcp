@@ -340,5 +340,48 @@ describe("node-core tools", () => {
       expect(astRes.matches.some((m) => m.file === "packages/shared/src/policies.ts")).toBe(true);
       expect(astRes.matches[0]!.start_line).toBeGreaterThanOrEqual(1);
     }
+  }, 20_000);
+
+  it("handles CRLF files in fs_read + fs_edit_safe while preserving CRLF line endings", () => {
+    const idem = new Map();
+    fs.writeFileSync(path.join(tmpRoot, "crlf.txt"), "alpha\r\nbeta\r\ngamma\r\n", "utf8");
+    const read = readFileSafe(tmpRoot, { path: "crlf.txt" });
+    expect(read.eol).toBe("crlf");
+    expect(read.content).toBe("alpha\nbeta\ngamma\n");
+
+    const edited = editFileSafe(
+      tmpRoot,
+      {
+        path: "crlf.txt",
+        mode: "replace",
+        search: "alpha\nbeta",
+        replace: "ALPHA\nBETA",
+        expected_sha256: read.sha256,
+        request_id: "crlf-req-1"
+      },
+      idem
+    );
+    expect(edited.ok).toBe(true);
+    expect(fs.readFileSync(path.join(tmpRoot, "crlf.txt"), "utf8")).toBe("ALPHA\r\nBETA\r\ngamma\r\n");
   });
+
+  it("ignores tools/ strictly at workspace root without hiding nested src/tools/ directories", async () => {
+    fs.writeFileSync(path.join(tmpRoot, "tools", "root-secret.ts"), "export const markerToken = 1;\n", "utf8");
+    const nestedTools = path.join(tmpRoot, "packages", "sub", "src", "tools");
+    fs.mkdirSync(nestedTools, { recursive: true });
+    fs.writeFileSync(path.join(nestedTools, "helper.ts"), "export const markerToken = 2;\n", "utf8");
+
+    const tree = listFsTree(tmpRoot, { max_depth: 6, max_entries: 100 });
+    const treePaths = tree.entries.map((e) => e.path);
+    expect(treePaths.some((p) => p.startsWith("tools/"))).toBe(false);
+    expect(treePaths).toContain("packages/sub/src/tools/helper.ts");
+
+    const searchRes = await searchCode(tmpRoot, { mode: "text", query: "markerToken" });
+    expect(searchRes.mode).toBe("text");
+    if (searchRes.mode === "text") {
+      const files = searchRes.matches.map((m) => m.file);
+      expect(files).not.toContain("tools/root-secret.ts");
+      expect(files).toContain("packages/sub/src/tools/helper.ts");
+    }
+  }, 15_000);
 });

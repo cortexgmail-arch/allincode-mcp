@@ -27,6 +27,7 @@ import {
 } from "../proxy/upstream.js";
 import { validateEndpointUrl } from "../security/auth.js";
 import {
+  OAUTH_CLIENT_SECRET_ENC_KEY,
   getOAuthStatus,
   revealOAuthClientSecret,
   revokeAllOAuthTokens,
@@ -681,13 +682,19 @@ export async function handleAdminApiRequest(
     const currentVersion = ctx.store.getActiveKeyVersion();
     let targetVersion = parsed.data.target_key_version ?? currentVersion;
 
-    // Auto-bump version when PREVIOUS_MASTER_KEY is configured and rows still carry currentVersion
+    // Auto-bump version when PREVIOUS_MASTER_KEY is configured and rows (or OAuth secret) still carry currentVersion
+    const oauthEnc = ctx.store.getSetting(OAUTH_CLIENT_SECRET_ENC_KEY);
     if (
       parsed.data.target_key_version === undefined &&
       ctx.env.PREVIOUS_MASTER_KEY?.trim() &&
-      connectors.length > 0
+      (connectors.length > 0 || (oauthEnc && oauthEnc.length > 0))
     ) {
-      const maxRowVer = Math.max(...connectors.map((c) => c.key_version));
+      const oauthVerMatch = oauthEnc ? /^v([1-9]\d*):/.exec(oauthEnc) : null;
+      const oauthVer = oauthVerMatch ? Number.parseInt(oauthVerMatch[1]!, 10) : 0;
+      const maxRowVer = Math.max(
+        ...connectors.map((c) => c.key_version),
+        oauthVer
+      );
       if (targetVersion <= maxRowVer) {
         targetVersion = maxRowVer + 1;
       }
@@ -729,6 +736,38 @@ export async function handleAdminApiRequest(
       }
     }
 
+    // Also re-encrypt OAUTH_CLIENT_SECRET_ENC_KEY when present (prevents Copy Client Secret breakage)
+    let oauthSecretReencrypted = false;
+    if (oauthEnc && oauthEnc.length > 0) {
+      try {
+        const oauthKeyring: VaultKeyring = {
+          masterKey: ctx.env.MASTER_KEY,
+          activeKeyVersion: targetVersion,
+          ...(ctx.env.PREVIOUS_MASTER_KEY ? { previousMasterKey: ctx.env.PREVIOUS_MASTER_KEY } : {})
+        };
+        let rotatedOAuth: { envelope: string; keyVersion: number };
+        try {
+          rotatedOAuth = await reencryptEnvelope(oauthEnc, oauthKeyring);
+        } catch {
+          const parsedVerMatch = /^v([1-9]\d*):/.exec(oauthEnc);
+          const envVer = parsedVerMatch ? Number.parseInt(parsedVerMatch[1]!, 10) : currentVersion;
+          const plain = await decryptEnvelope(oauthEnc, {
+            masterKey: ctx.env.MASTER_KEY,
+            activeKeyVersion: envVer,
+            ...(ctx.env.PREVIOUS_MASTER_KEY ? { previousMasterKey: ctx.env.PREVIOUS_MASTER_KEY } : {})
+          });
+          rotatedOAuth = {
+            envelope: await encryptEnvelope(plain.plaintext, ctx.env.MASTER_KEY, targetVersion),
+            keyVersion: targetVersion
+          };
+        }
+        ctx.store.setSetting(OAUTH_CLIENT_SECRET_ENC_KEY, rotatedOAuth.envelope);
+        oauthSecretReencrypted = true;
+      } catch {
+        failedNames.push("oauth_client_secret");
+      }
+    }
+
     if (failedNames.length === 0) {
       ctx.store.updateSettings({ active_key_version: targetVersion });
     }
@@ -739,6 +778,7 @@ export async function handleAdminApiRequest(
       active_key_version: failedNames.length === 0 ? targetVersion : currentVersion,
       rotated_count: rotatedIds.length,
       total_connectors: connectors.length,
+      oauth_secret_reencrypted: oauthSecretReencrypted,
       failed_count: failedNames.length,
       ...(failedNames.length > 0 ? { failed_connectors: failedNames } : {})
     });
@@ -787,6 +827,7 @@ export async function handleAdminApiRequest(
 
     let updatedConnectors = 0;
     const skippedNewConnectors: string[] = [];
+    const skippedSsrfConnectors: Array<{ name: string; reason: string }> = [];
     const existingByName = new Map<string, StoredConnector>(
       ctx.store.listConnectors().map((c) => [c.name, c])
     );
@@ -801,6 +842,7 @@ export async function handleAdminApiRequest(
       if (item.endpoint_url !== undefined) {
         const urlCheck = validateEndpointUrl(item.endpoint_url, { allowLoopbackDev });
         if (!urlCheck.ok) {
+          skippedSsrfConnectors.push({ name: item.name, reason: urlCheck.reason });
           continue;
         }
       }
@@ -822,7 +864,8 @@ export async function handleAdminApiRequest(
       ok: true,
       imported_policies: importedPolicies,
       updated_connectors: updatedConnectors,
-      skipped_new_connectors: skippedNewConnectors
+      skipped_new_connectors: skippedNewConnectors,
+      skipped_ssrf_connectors: skippedSsrfConnectors
     });
   }
 

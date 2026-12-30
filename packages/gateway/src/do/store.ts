@@ -740,6 +740,7 @@ export class GatewayStore {
     ttlMs: number = IDEMPOTENCY_TTL_MS
   ): void {
     const now = this.now();
+    this.sql.exec(`DELETE FROM idempotency_cache WHERE expires_at <= ?`, now);
     const scopeKey = this.buildScopeKey(connectorId, toolName, requestId);
     this.sql.exec(
       `INSERT INTO idempotency_cache (scope_key, args_sha256, response_json, created_at, expires_at)
@@ -755,6 +756,10 @@ export class GatewayStore {
       now,
       now + ttlMs
     );
+  }
+
+  public pruneExpiredIdempotency(): void {
+    this.sql.exec(`DELETE FROM idempotency_cache WHERE expires_at <= ?`, this.now());
   }
 
   // ---- Audit Logs ----
@@ -774,6 +779,41 @@ export class GatewayStore {
       Math.max(0, Math.round(entry.bytes_in ?? 0)),
       Math.max(0, Math.round(entry.bytes_out ?? 0))
     );
+    // Keep last 10,000 rows bounded inside DO SQLite
+    this.sql.exec(
+      `DELETE FROM audit_logs WHERE id <= (
+         SELECT id FROM audit_logs ORDER BY id DESC LIMIT 1 OFFSET 10000
+       )`
+    );
+  }
+
+  // ---- Persistent Job Owners (job_id -> connector_id) ----
+
+  public recordJobOwner(jobId: string, connectorId: string): void {
+    const now = this.now();
+    this.sql.exec(
+      `INSERT INTO job_owners (job_id, connector_id, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(job_id) DO UPDATE SET
+         connector_id = excluded.connector_id,
+         updated_at = excluded.updated_at`,
+      jobId,
+      connectorId,
+      now
+    );
+    // Keep at most 1,000 recent mappings
+    this.sql.exec(
+      `DELETE FROM job_owners WHERE job_id IN (
+         SELECT job_id FROM job_owners ORDER BY updated_at DESC LIMIT -1 OFFSET 1000
+       )`
+    );
+  }
+
+  public getJobOwner(jobId: string): string | null {
+    const row = this.sql
+      .exec<{ connector_id: string }>(`SELECT connector_id FROM job_owners WHERE job_id = ?`, jobId)
+      .toArray()[0];
+    return row?.connector_id ?? null;
   }
 
   public listAuditLogs(limit = 50): AuditLogRecord[] {
@@ -818,6 +858,27 @@ export class GatewayStore {
     request_id?: string | null;
     ttl_ms?: number;
   }): OfflineQueueItem {
+    this.expireOfflineQueueItems();
+    const requestId = input.request_id?.trim() || null;
+    if (requestId) {
+      const existing = this.sql
+        .exec<OfflineQueueRow>(
+          `SELECT id, connector_id, tool_name, args_json, request_id, status,
+                  result_json, error_text, created_at, expires_at, updated_at
+           FROM offline_queue
+           WHERE connector_id = ? AND tool_name = ? AND request_id = ?
+             AND status IN ('queued', 'dispatched', 'completed')
+           ORDER BY created_at DESC LIMIT 1`,
+          input.connector_id,
+          input.tool_name,
+          requestId
+        )
+        .toArray()[0];
+      if (existing) {
+        return { ...existing };
+      }
+    }
+
     const now = this.now();
     const id = input.id ?? `q_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const expiresAt = now + (input.ttl_ms ?? OFFLINE_QUEUE_DEFAULT_TTL_MS);
@@ -830,7 +891,7 @@ export class GatewayStore {
       input.connector_id,
       input.tool_name,
       input.args_json,
-      input.request_id ?? null,
+      requestId,
       now,
       expiresAt,
       now

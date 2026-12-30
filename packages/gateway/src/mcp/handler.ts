@@ -260,7 +260,30 @@ function extractJobIdFromToolResult(result: unknown): string | null {
   return null;
 }
 
-function isCallRetryable(annotations: McpToolAnnotations | undefined, requestId: string | null): boolean {
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_SESSIONS = 500;
+
+function pruneSessions(sessions: Map<string, McpSessionRecord>, now: number): void {
+  for (const [id, rec] of sessions.entries()) {
+    if (now - rec.lastSeenAt > SESSION_TTL_MS) {
+      sessions.delete(id);
+    }
+  }
+  while (sessions.size >= MAX_SESSIONS) {
+    const oldest = sessions.keys().next().value;
+    if (oldest === undefined) break;
+    sessions.delete(oldest);
+  }
+}
+
+function isCallRetryable(
+  annotations: McpToolAnnotations | undefined,
+  requestId: string | null,
+  toolName?: string
+): boolean {
+  if (toolName === "verify_project") {
+    return false;
+  }
   return annotations?.readOnlyHint === true || (requestId !== null && requestId.trim().length > 0);
 }
 
@@ -361,6 +384,7 @@ export async function handleMcpRequest(
           ? incomingSessionId
           : crypto.randomUUID();
       const now = state.store.now();
+      pruneSessions(state.sessions, now);
       state.sessions.set(sessionId, {
         id: sessionId,
         protocolVersion,
@@ -371,7 +395,7 @@ export async function handleMcpRequest(
       const payload = jsonRpcSuccess(rpcId, {
         protocolVersion,
         capabilities: {
-          tools: { listChanged: true }
+          tools: { listChanged: false }
         },
         serverInfo: {
           name: GATEWAY_SERVICE_NAME,
@@ -654,11 +678,12 @@ export async function handleMcpRequest(
           chosen = matched;
         } else if (
           (toolName === "job_logs" || toolName === "job_stop") &&
-          typeof toolArgs.job_id === "string" &&
-          state.jobOwners
+          typeof toolArgs.job_id === "string"
         ) {
           // Auto-route job_logs/job_stop to the exact tunnel_node that owns job_id
-          const ownerConnectorId = state.jobOwners.get(toolArgs.job_id);
+          // (check fast in-memory cache first, then durable DO SQLite `job_owners`)
+          const ownerConnectorId =
+            state.jobOwners?.get(toolArgs.job_id) ?? state.store.getJobOwner(toolArgs.job_id);
           if (ownerConnectorId) {
             const ownerMatch = tunnelTargets.find((t) => t.connector.id === ownerConnectorId);
             if (ownerMatch) {
@@ -712,6 +737,11 @@ export async function handleMcpRequest(
             delete forwardArgs.node_id;
           }
 
+          const rpcMeta =
+            toolName === "git_push" || toolName === "session_init"
+              ? { allincode_policies: state.store.listLocalToolPolicies() }
+              : undefined;
+
           const authHeaders = await decryptConnectorHeaders(
             chosen.connector,
             keyring,
@@ -725,8 +755,9 @@ export async function handleMcpRequest(
               authHeaders,
               toolName,
               toolArgs: forwardArgs,
+              ...(rpcMeta ? { rpcMeta } : {}),
               allowLoopbackDev,
-              retryable: isCallRetryable(chosen.annotations, requestIdFromArgs),
+              retryable: isCallRetryable(chosen.annotations, requestIdFromArgs, toolName),
               ...(state.circuitBreakers ? { circuitBreakers: state.circuitBreakers } : {}),
               ...(state.retrySleepFn ? { retrySleepFn: state.retrySleepFn } : {}),
               ...(state.retryJitterFn ? { retryJitterFn: state.retryJitterFn } : {})
@@ -788,8 +819,9 @@ export async function handleMcpRequest(
             if (returnedJobId) {
               if (state.recordJobOwner) {
                 state.recordJobOwner(returnedJobId, chosen.connector.id);
-              } else if (state.jobOwners) {
-                state.jobOwners.set(returnedJobId, chosen.connector.id);
+              } else {
+                state.store.recordJobOwner(returnedJobId, chosen.connector.id);
+                state.jobOwners?.set(returnedJobId, chosen.connector.id);
               }
             }
           }

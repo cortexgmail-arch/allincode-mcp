@@ -94,6 +94,9 @@ export function createTestGatewayHarness(overrides?: Partial<Omit<Env, "GATEWAY_
       ? { PREVIOUS_MASTER_KEY: overrides.PREVIOUS_MASTER_KEY }
       : {}),
     MCP_CLIENT_TOKEN: overrides?.MCP_CLIENT_TOKEN ?? "test-mcp-client-token-9f8e7d6c",
+    ...(overrides?.NODE_BRIDGE_TOKEN !== undefined
+      ? { NODE_BRIDGE_TOKEN: overrides.NODE_BRIDGE_TOKEN }
+      : {}),
     ...(overrides?.ADMIN_SECRET_PATH !== undefined
       ? { ADMIN_SECRET_PATH: overrides.ADMIN_SECRET_PATH }
       : {}),

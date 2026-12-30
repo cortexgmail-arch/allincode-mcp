@@ -1,5 +1,12 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { GatewayError, ERROR_CODES, NetworkModeSchema, RuntimeModeSchema } from "@allincode/shared";
+import {
+  ERROR_CODES,
+  GatewayError,
+  LocalToolPolicySchema,
+  NetworkModeSchema,
+  RuntimeModeSchema,
+  type LocalToolPolicy
+} from "@allincode/shared";
 import { z } from "zod";
 import { resolveWorkspaceRoot } from "./security/workspace.js";
 import { editFileSafe, listFsTree, readFileSafe } from "./tools/fs-tools.js";
@@ -66,6 +73,18 @@ function errorResult(err: unknown) {
   };
 }
 
+const PoliciesSyncSchema = z.array(LocalToolPolicySchema);
+
+function extractSyncedPolicies(extra: unknown): LocalToolPolicy[] | null {
+  if (typeof extra !== "object" || extra === null) return null;
+  const meta = (extra as { _meta?: unknown })._meta;
+  if (typeof meta !== "object" || meta === null) return null;
+  const raw = (meta as { allincode_policies?: unknown }).allincode_policies;
+  if (!Array.isArray(raw)) return null;
+  const parsed = PoliciesSyncSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
 export function createNodeCoreServer(
   ctx: NodeCoreContext,
   jobManager: JobManager = new JobManager()
@@ -127,8 +146,12 @@ export function createNodeCoreServer(
         openWorldHint: false
       }
     },
-    async (args) => {
+    async (args, extra) => {
       try {
+        const synced = extractSyncedPolicies(extra);
+        if (synced) {
+          ctx.policies = synced;
+        }
         return okResult(await runSessionInit(ctx, args));
       } catch (err) {
         return errorResult(err);
@@ -391,8 +414,12 @@ export function createNodeCoreServer(
         openWorldHint: true
       }
     },
-    async (args) => {
+    async (args, extra) => {
       try {
+        const synced = extractSyncedPolicies(extra);
+        if (synced) {
+          ctx.policies = synced;
+        }
         return okResult(
           await gitPushSafe({
             workspaceRoot: ctx.workspaceRoot,

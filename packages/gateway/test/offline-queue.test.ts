@@ -235,6 +235,41 @@ describe("DO SQLite offline_queue, sync vs async separation, TTL & auto-drain", 
       ).json()) as { ok: boolean; queue_drain?: { completed: number } };
       expect(testResp.ok).toBe(true);
       expect(testResp.queue_drain?.completed).toBe(1);
+
+      // 5. Deduplicate enqueueOfflineTask on (connector_id, tool_name, request_id)
+      const dedup1 = store.enqueueOfflineTask({
+        connector_id: node.id,
+        tool_name: "job_run",
+        args_json: JSON.stringify({ command: "echo dedup", request_id: "dedup-req-1" }),
+        request_id: "dedup-req-1"
+      });
+      const dedup2 = store.enqueueOfflineTask({
+        connector_id: node.id,
+        tool_name: "job_run",
+        args_json: JSON.stringify({ command: "echo dedup", request_id: "dedup-req-1" }),
+        request_id: "dedup-req-1"
+      });
+      expect(dedup2.id).toBe(dedup1.id);
+      const queuedMatches = store
+        .listOfflineQueueItems({ connector_id: node.id, status: "queued" })
+        .filter((item) => item.request_id === "dedup-req-1");
+      expect(queuedMatches).toHaveLength(1);
+
+      // 6. Global Kill Switch blocks auto-drain during POST /api/connectors/:id/test
+      store.setKillSwitch(true);
+      const testUnderKill = (await (
+        await worker.fetch(
+          new Request(`https://gateway.example.test/${SECRET_PATH}/api/connectors/${node.id}/test`, {
+            method: "POST",
+            headers: { Cookie: cookie, "X-CSRF-Token": csrf_token }
+          }),
+          harness.env
+        )
+      ).json()) as { ok: boolean; queue_drain?: { completed: number } };
+      expect(testUnderKill.ok).toBe(true);
+      expect(testUnderKill.queue_drain).toBeUndefined();
+      expect(store.getOfflineQueueItem(dedup1.id)?.status).toBe("queued");
+      store.setKillSwitch(false);
     } finally {
       harness.close();
     }

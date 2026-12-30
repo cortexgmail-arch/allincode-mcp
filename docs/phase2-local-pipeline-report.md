@@ -1,7 +1,7 @@
 # Phase 2 Local Coding Node & Pipeline E2E Report
 
 **Date:** 2026-12-29  
-**Workspace:** `C:\Projects\AgentWorkspace\AllInCode-MCP`  
+**Workspace:** `<REPO_ROOT>`  
 **Scope:** Additive error codes in `@allincode/shared`, full `packages/node-core` stdio MCP server, `configs/mcp-proxy.local.json` standardized on `127.0.0.1:8788`, unit tests, and live practical E2E verification over Streamable HTTP. No `/admin` UI, remote GitHub/GitLab proxying, `cloudflared`, or Docker runtime implemented yet.
 
 ---
@@ -82,7 +82,7 @@ Executed against `127.0.0.1:8788` (exit code `0`, total wall-clock `28 s`, **0 o
 
 | Tool | Status on This Host | Details |
 | --- | --- | --- |
-| `uv` / `uvx` | **Installed** | `uv 0.12.10` at `C:\Users\M\AppData\Local\hermes\bin\uv.exe` |
+| `uv` / `uvx` | **Installed** | `uv 0.12.10` (`<USER_LOCAL>/uv.exe`) |
 | `docker` | **Not installed** | `session_init` falls back cleanly to `runtime: "native"` with warning |
 | `serena` | **Not installed** | Reference repo cloned at `tools/repos/serena` (`8fbaa08`); CLI not on `PATH` |
 

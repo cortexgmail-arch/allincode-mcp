@@ -16,6 +16,14 @@ export const FORBIDDEN_CONTAINER_ENV_EXACT = new Set<string>([
   "GITHUB_TOKEN",
   "GH_TOKEN",
   "GITHUB_PAT",
+  "GITLAB_TOKEN",
+  "GL_TOKEN",
+  "OPENAI_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "AWS_ACCESS_KEY_ID",
+  "AWS_SECRET_ACCESS_KEY",
   "MASTER_KEY",
   "PREVIOUS_MASTER_KEY",
   "MCP_CLIENT_TOKEN",
@@ -32,7 +40,11 @@ const FORBIDDEN_MOUNT_SEGMENTS = [
   ".config\\gh",
   ".aws",
   ".gnupg",
-  ".kube"
+  ".kube",
+  "docker.sock",
+  "id_rsa",
+  "id_ed25519",
+  "id_ecdsa"
 ];
 
 export interface DockerRunOptions {
@@ -66,7 +78,7 @@ export function isForbiddenContainerEnvKey(key: string): boolean {
   return FORBIDDEN_CONTAINER_ENV_EXACT.has(upper) || upper.startsWith("CF_ACCESS_");
 }
 
-function assertMountSafe(mountSpec: string): void {
+export function assertMountSafe(mountSpec: string): void {
   const lower = mountSpec.toLowerCase();
   for (const segment of FORBIDDEN_MOUNT_SEGMENTS) {
     if (lower.includes(segment)) {

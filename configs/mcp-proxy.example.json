@@ -3,7 +3,7 @@
     "baseURL": "http://127.0.0.1:8788",
     "addr": "127.0.0.1:8788",
     "name": "allincode-local-mcp-proxy",
-    "version": "0.2.0",
+    "version": "1.0.0",
     "type": "streamable-http",
     "startupGracePeriod": "60s",
     "options": {
@@ -17,7 +17,7 @@
       "args": ["packages/node-core/dist/index.js"],
       "timeout": "30s",
       "env": {
-        "WORKSPACE_ROOT": "C:\\Projects\\AgentWorkspace\\AllInCode-MCP"
+        "WORKSPACE_ROOT": "${WORKSPACE_ROOT}"
       },
       "options": {
         "panicIfInvalid": true,
@@ -25,7 +25,7 @@
       }
     },
     "cbm": {
-      "command": "tools/bin/codebase-memory-mcp.exe",
+      "command": "tools/bin/codebase-memory-mcp",
       "args": [],
       "timeout": "60s",
       "env": {

@@ -66,7 +66,9 @@ export class GatewayStateDO implements DurableObject {
   }
 
   public recordJobOwner(jobId: string, connectorId: string): void {
-    // Bounded LRU-like cap (500 entries) to protect DO memory
+    // Persist job_id -> connector_id in DO SQLite so ownership survives DO hibernation
+    this.store.recordJobOwner(jobId, connectorId);
+    // Keep in-memory mirror bounded as fast path
     if (this.jobOwners.size >= 500 && !this.jobOwners.has(jobId)) {
       const oldestKey = this.jobOwners.keys().next().value;
       if (oldestKey !== undefined) {
@@ -110,7 +112,7 @@ export class GatewayStateDO implements DurableObject {
 
     // 0. OAuth 2.1 Discovery, Authorization & Token endpoints (MCP 2025-11-25)
     if (isOAuthRoute(url.pathname)) {
-      return handleOAuthRequest(request, this.env, this.store, this.oauthCodes);
+      return handleOAuthRequest(request, this.env, this.store, this.oauthCodes, this.rateLimits);
     }
 
     // 0b. Outbound HTTPS-443 Long-Poll Node Bridge

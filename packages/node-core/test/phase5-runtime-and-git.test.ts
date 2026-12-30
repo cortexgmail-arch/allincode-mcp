@@ -99,6 +99,9 @@ describe("DockerRuntime hardened args & Zero-Credential Container Policy", () =>
         GITHUB_TOKEN: "ghp_secret",
         GH_TOKEN: "ghp_secret2",
         GITHUB_PAT: "github_pat_secret",
+        GITLAB_TOKEN: "glpat_secret",
+        OPENAI_API_KEY: "sk-openai-secret",
+        ANTHROPIC_API_KEY: "sk-ant-secret",
         MASTER_KEY: "super-master-key",
         MCP_CLIENT_TOKEN: "client-secret",
         ADMIN_PASSWORD: "admin-secret",
@@ -127,6 +130,9 @@ describe("DockerRuntime hardened args & Zero-Credential Container Policy", () =>
       "GITHUB_TOKEN",
       "GH_TOKEN",
       "GITHUB_PAT",
+      "GITLAB_TOKEN",
+      "OPENAI_API_KEY",
+      "ANTHROPIC_API_KEY",
       "MASTER_KEY",
       "MCP_CLIENT_TOKEN",
       "ADMIN_PASSWORD",
@@ -149,6 +155,24 @@ describe("DockerRuntime hardened args & Zero-Credential Container Policy", () =>
         projectDir: "proj",
         resources,
         extraMounts: ["/home/user/.ssh:/root/.ssh:ro"]
+      })
+    ).toThrow(/Zero-Credential/i);
+
+    expect(() =>
+      buildDockerRunArgs({
+        workspaceRoot: tmpRoot,
+        projectDir: "proj",
+        resources,
+        extraMounts: ["/var/run/docker.sock:/var/run/docker.sock:rw"]
+      })
+    ).toThrow(/Zero-Credential/i);
+
+    expect(() =>
+      buildDockerRunArgs({
+        workspaceRoot: tmpRoot,
+        projectDir: "proj",
+        resources,
+        extraMounts: ["/home/user/id_rsa:/tmp/id_rsa:ro"]
       })
     ).toThrow(/Zero-Credential/i);
   });
@@ -270,12 +294,15 @@ describe("host-gated git_push", () => {
       })
     ).rejects.toMatchObject({ code: ERROR_CODES.IDEMPOTENCY_CONFLICT });
 
-    // Embedded PAT/URL credential redaction
+    // Embedded PAT/URL/Basic/query-token credential redaction
     const redacted = sanitizeGitOutput(
-      "fatal: unable to access 'https://user:ghp_1234567890abcdef@github.com/org/repo.git/': Authorization: Bearer abcdef1234567890"
+      "fatal: unable to access 'https://user:ghp_1234567890abcdef@github.com/org/repo.git/?token=tok_secret&access_token=act_secret': Authorization: Bearer abcdef1234567890 Authorization: Basic dXNlcjpwYXNz"
     );
     expect(redacted).not.toContain("ghp_1234567890abcdef");
     expect(redacted).not.toContain("abcdef1234567890");
+    expect(redacted).not.toContain("dXNlcjpwYXNz");
+    expect(redacted).not.toContain("tok_secret");
+    expect(redacted).not.toContain("act_secret");
     expect(redacted).toContain("https://***@github.com");
   });
 });

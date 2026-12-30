@@ -258,7 +258,7 @@ th{color:var(--muted);font-weight:600;background:rgba(10,16,32,.4)}
           </div>
 
           <div class="card">
-            <h3>OAuth 2.1 (Gemini / Web MCP Clients)</h3>
+            <h3>OAuth 2.1 (MCP Clients — Web / Desktop)</h3>
             <div class="oauth-meta">
               <span class="muted">Status:</span><span id="sOAuthStatus" class="badge">Not configured</span>
               <span class="muted" style="margin-left:6px">Token Epoch:</span><span id="sOAuthEpoch" class="badge">1</span>
@@ -290,7 +290,7 @@ th{color:var(--muted);font-weight:600;background:rgba(10,16,32,.4)}
               </label>
             </div>
             <div id="oauthNewBox" class="hidden" style="background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.4);border-radius:8px;padding:8px 10px;margin-bottom:10px;font-size:12px;color:#a7f3d0">
-              New OAuth credentials generated. Use the Copy buttons above to paste into Gemini.
+              New OAuth credentials generated. Use the Copy buttons above to paste into your MCP client.
             </div>
             <div class="row-gap">
               <button id="rotateOAuthBtn" class="btn-primary btn-sm" type="button">Generate / Rotate OAuth</button>
@@ -710,7 +710,7 @@ th{color:var(--muted);font-weight:600;background:rgba(10,16,32,.4)}
       $("sOAuthSecretHint").textContent = o.client_secret_hint || "—";
       $("copyOAuthSecretBtn").disabled = !o.configured;
       $("sOAuthEpoch").textContent = String(o.token_epoch || 1);
-      $("sAllowQueryToken").checked = o.allow_query_token !== false;
+      $("sAllowQueryToken").checked = o.allow_query_token === true;
     }
   }
 
@@ -802,7 +802,7 @@ th{color:var(--muted);font-weight:600;background:rgba(10,16,32,.4)}
   $("sAllowQueryToken").addEventListener("change", async () => {
     try {
       const res = await api("/settings", { method: "PATCH", body: { allow_query_token: $("sAllowQueryToken").checked } });
-      if (res.oauth) $("sAllowQueryToken").checked = res.oauth.allow_query_token !== false;
+      if (res.oauth) $("sAllowQueryToken").checked = res.oauth.allow_query_token === true;
       toast($("sAllowQueryToken").checked ? "URL ?token= auth enabled." : "URL ?token= auth disabled (OAuth / Bearer header only).", "ok");
     } catch (err) { toast(err.message, "err"); }
   });

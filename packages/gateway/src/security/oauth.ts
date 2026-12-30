@@ -1,3 +1,10 @@
+import {
+  checkLoginRateLimit,
+  clearFailedLogins,
+  getLoginClientKey,
+  recordFailedLogin,
+  type LoginRateLimitEntry
+} from "../admin/auth.js";
 import { decryptEnvelope, encryptEnvelope, sha256Bytes, utf8ToBytes } from "../crypto/vault.js";
 import type { GatewayStore } from "../do/store.js";
 import type { Env } from "../types.js";
@@ -168,10 +175,32 @@ export function getOAuthTokenEpoch(store: GatewayStore): number {
   return Number.isFinite(parsed) && parsed >= 1 ? parsed : 1;
 }
 
+const OAUTH_CSRF_COOKIE = "aic_oauth_csrf";
+
+function extractCookieValue(cookieHeader: string | null, cookieName: string): string | null {
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq === -1) continue;
+    if (part.slice(0, eq).trim() === cookieName) {
+      return part.slice(eq + 1).trim();
+    }
+  }
+  return null;
+}
+
+function buildOAuthCsrfCookieHeader(requestUrl: URL, token: string): string {
+  const isDevHttpLoopback =
+    requestUrl.protocol === "http:" &&
+    (requestUrl.hostname === "127.0.0.1" || requestUrl.hostname === "localhost");
+  const secureFlag = isDevHttpLoopback ? "" : "; Secure";
+  return `${OAUTH_CSRF_COOKIE}=${token}; Path=/oauth/authorize; HttpOnly${secureFlag}; SameSite=Lax; Max-Age=600`;
+}
+
 export function isQueryTokenAllowed(store: GatewayStore): boolean {
   const raw = store.getSetting(ALLOW_QUERY_TOKEN_KEY);
-  // Default ON for backward compatibility until user turns it off in /admin
-  return raw !== "0";
+  // Default OFF for security; opt in explicitly via /admin -> Settings & Security
+  return raw === "1";
 }
 
 export function setQueryTokenAllowed(store: GatewayStore, allowed: boolean): void {
@@ -276,7 +305,12 @@ async function verifySignedToken(
   const body = parts[1]!;
   const sig = parts[2]!;
   const expectedSig = await hmacSign(env.MASTER_KEY, `${expectedPrefix}.${body}`);
-  if (!(await constantTimeEqualStr(sig, expectedSig))) {
+  let sigOk = await constantTimeEqualStr(sig, expectedSig);
+  if (!sigOk && env.PREVIOUS_MASTER_KEY?.trim()) {
+    const prevSig = await hmacSign(env.PREVIOUS_MASTER_KEY.trim(), `${expectedPrefix}.${body}`);
+    sigOk = await constantTimeEqualStr(sig, prevSig);
+  }
+  if (!sigOk) {
     return null;
   }
   const decodedBytes = base64UrlToBytes(body);
@@ -355,6 +389,8 @@ function renderAuthorizeHtml(params: {
   codeChallenge: string;
   codeChallengeMethod: string;
   scope: string;
+  csrfToken: string;
+  csrfCookieHeader?: string;
   errorMessage?: string;
 }): Response {
   const errBlock = params.errorMessage
@@ -388,6 +424,7 @@ function renderAuthorizeHtml(params: {
     </div>
     ${errBlock}
     <form method="POST" action="/oauth/authorize">
+      <input type="hidden" name="csrf_token" value="${escapeHtmlAttr(params.csrfToken)}">
       <input type="hidden" name="client_id" value="${escapeHtmlAttr(params.clientId)}">
       <input type="hidden" name="redirect_uri" value="${escapeHtmlAttr(params.redirectUri)}">
       <input type="hidden" name="state" value="${escapeHtmlAttr(params.state)}">
@@ -402,18 +439,19 @@ function renderAuthorizeHtml(params: {
 </body>
 </html>`;
 
-  return new Response(html, {
-    status: 200,
-    headers: {
-      "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "no-store",
-      "Content-Security-Policy":
-        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https: http://127.0.0.1:* http://localhost:*; frame-ancestors 'none'; base-uri 'none'",
-      "X-Content-Type-Options": "nosniff",
-      "Referrer-Policy": "no-referrer",
-      "X-Robots-Tag": "noindex"
-    }
+  const headers = new Headers({
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Content-Security-Policy":
+      "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https: http://127.0.0.1:* http://localhost:*; frame-ancestors 'none'; base-uri 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "X-Robots-Tag": "noindex"
   });
+  if (params.csrfCookieHeader) {
+    headers.set("Set-Cookie", params.csrfCookieHeader);
+  }
+  return new Response(html, { status: 200, headers });
 }
 
 function oauthError(
@@ -444,7 +482,8 @@ export async function handleOAuthRequest(
   request: Request,
   env: Env,
   store: GatewayStore,
-  authCodes: Map<string, OAuthAuthCodeRecord>
+  authCodes: Map<string, OAuthAuthCodeRecord>,
+  rateLimits: Map<string, LoginRateLimitEntry> = new Map()
 ): Promise<Response> {
   const url = new URL(request.url);
   const origin = url.origin;
@@ -522,22 +561,47 @@ export async function handleOAuthRequest(
       if (!isAllowedRedirectUri(redirectUri)) {
         return oauthError("invalid_request", "Invalid redirect_uri.");
       }
-      if (codeChallenge && codeChallengeMethod && codeChallengeMethod !== "S256") {
-        return oauthError("invalid_request", "Only code_challenge_method=S256 is supported.");
+      if (!codeChallenge || codeChallengeMethod !== "S256") {
+        return oauthError("invalid_request", "PKCE with code_challenge_method=S256 is required.");
       }
 
+      const csrfToken = randomBase64Url(24);
       return renderAuthorizeHtml({
         clientId,
         redirectUri,
         state,
         codeChallenge,
         codeChallengeMethod,
-        scope
+        scope,
+        csrfToken,
+        csrfCookieHeader: buildOAuthCsrfCookieHeader(url, csrfToken)
       });
     }
 
     if (method === "POST") {
+      const clientKey = `oauth:${getLoginClientKey(request)}`;
+      const now = store.now();
+      const limit = checkLoginRateLimit(rateLimits, clientKey, now);
+      if (!limit.allowed) {
+        return jsonResponse(
+          { error: "slow_down", error_description: "Too many failed authorization attempts. Try again later." },
+          {
+            status: 429,
+            headers: {
+              "Cache-Control": "no-store",
+              "Retry-After": String(limit.retryAfterSeconds)
+            }
+          }
+        );
+      }
+
       const form = await request.formData();
+      const csrfForm = String(form.get("csrf_token") ?? "");
+      const csrfCookie = extractCookieValue(request.headers.get("Cookie"), OAUTH_CSRF_COOKIE) ?? "";
+      if (!csrfForm || !csrfCookie || !(await constantTimeEqualStr(csrfForm, csrfCookie))) {
+        return oauthError("invalid_request", "Invalid or missing CSRF token.", 403, store, "oauth_authorize");
+      }
+
       const clientId = String(form.get("client_id") ?? "");
       const redirectUri = String(form.get("redirect_uri") ?? "");
       const state = String(form.get("state") ?? "");
@@ -549,9 +613,14 @@ export async function handleOAuthRequest(
       if (clientId !== activeClientId || !isAllowedRedirectUri(redirectUri)) {
         return oauthError("invalid_request", "Invalid client_id or redirect_uri.");
       }
+      if (!codeChallenge || codeChallengeMethod !== "S256") {
+        return oauthError("invalid_request", "PKCE with code_challenge_method=S256 is required.");
+      }
 
       const passwordOk = await constantTimeEqualStr(password, env.ADMIN_PASSWORD ?? "");
       if (!passwordOk) {
+        recordFailedLogin(rateLimits, clientKey, now);
+        const nextCsrf = randomBase64Url(24);
         return renderAuthorizeHtml({
           clientId,
           redirectUri,
@@ -559,12 +628,15 @@ export async function handleOAuthRequest(
           codeChallenge,
           codeChallengeMethod,
           scope,
+          csrfToken: nextCsrf,
+          csrfCookieHeader: buildOAuthCsrfCookieHeader(url, nextCsrf),
           errorMessage: "Incorrect Admin password. Please try again."
         });
       }
 
+      clearFailedLogins(rateLimits, clientKey);
+
       // Prune expired in-memory codes & persist code in DO SQLite (survives hibernation)
-      const now = store.now();
       for (const [k, rec] of authCodes.entries()) {
         if (rec.expiresAt <= now) authCodes.delete(k);
       }
@@ -574,8 +646,8 @@ export async function handleOAuthRequest(
         code,
         clientId,
         redirectUri,
-        codeChallenge: codeChallenge || null,
-        codeChallengeMethod: codeChallengeMethod || null,
+        codeChallenge,
+        codeChallengeMethod: "S256",
         scope: scope || "mcp",
         expiresAt: now + AUTH_CODE_TTL_MS
       });
@@ -676,17 +748,15 @@ export async function handleOAuthRequest(
       if (!rec || rec.expiresAt <= store.now() || rec.clientId !== activeClientId) {
         return oauthError("invalid_grant", "Authorization code is invalid or expired.", 400, store, "oauth_token");
       }
-      if (redirectUri && redirectUri !== rec.redirectUri) {
-        return oauthError("invalid_grant", "redirect_uri mismatch.", 400, store, "oauth_token");
+      if (!redirectUri || redirectUri !== rec.redirectUri) {
+        return oauthError("invalid_grant", "redirect_uri mismatch or missing.", 400, store, "oauth_token");
       }
-      if (rec.codeChallenge) {
-        if (!codeVerifier) {
-          return oauthError("invalid_grant", "PKCE code_verifier is required.", 400, store, "oauth_token");
-        }
-        const computed = bytesToBase64Url(await sha256Bytes(codeVerifier));
-        if (!(await constantTimeEqualStr(computed, rec.codeChallenge))) {
-          return oauthError("invalid_grant", "PKCE code_verifier mismatch.", 400, store, "oauth_token");
-        }
+      if (!rec.codeChallenge || rec.codeChallengeMethod !== "S256" || !codeVerifier) {
+        return oauthError("invalid_grant", "PKCE S256 code_verifier is required.", 400, store, "oauth_token");
+      }
+      const computed = bytesToBase64Url(await sha256Bytes(codeVerifier));
+      if (!(await constantTimeEqualStr(computed, rec.codeChallenge))) {
+        return oauthError("invalid_grant", "PKCE code_verifier mismatch.", 400, store, "oauth_token");
       }
 
       const accessToken = await issueSignedToken(env, {

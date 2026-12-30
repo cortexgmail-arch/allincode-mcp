@@ -1,5 +1,9 @@
 # Local downloaded binaries and cloned upstream repos (never commit)
 /tools/
+configs/mcp-proxy.local.json
+configs/tray.local.json
+logs/
+*.lnk
 
 # Node / JS build & dependencies
 node_modules/

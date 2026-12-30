@@ -3,6 +3,7 @@ export interface Env {
   MASTER_KEY: string;
   PREVIOUS_MASTER_KEY?: string;
   MCP_CLIENT_TOKEN: string;
+  NODE_BRIDGE_TOKEN?: string;
   ADMIN_SECRET_PATH?: string;
   ADMIN_PASSWORD?: string;
   CF_ACCESS_ENABLED?: string;

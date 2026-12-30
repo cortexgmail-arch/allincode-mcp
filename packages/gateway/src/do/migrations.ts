@@ -1,7 +1,7 @@
 import { DEFAULT_LOCAL_TOOL_POLICIES } from "@allincode/shared";
 import type { SqlStorageLike } from "./sql.js";
 
-export const LATEST_SCHEMA_VERSION = 2;
+export const LATEST_SCHEMA_VERSION = 3;
 
 interface Migration {
   version: number;
@@ -130,6 +130,18 @@ const MIGRATIONS: readonly Migration[] = [
           error_text TEXT,
           created_at INTEGER NOT NULL,
           expires_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+    }
+  },
+  {
+    version: 3,
+    apply(sql) {
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS job_owners (
+          job_id TEXT PRIMARY KEY,
+          connector_id TEXT NOT NULL,
           updated_at INTEGER NOT NULL
         );
       `);

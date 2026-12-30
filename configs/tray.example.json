@@ -1,0 +1,10 @@
+{
+  "gateway_url": "https://<your-worker>.workers.dev",
+  "admin_url": "https://<your-worker>.workers.dev/<ADMIN_SECRET_PATH>/admin",
+  "mcp_client_token": "",
+  "node_bridge_token": "",
+  "local_proxy_auth_token": "",
+  "serena_port": 8791,
+  "enable_serena": true,
+  "enable_bridge": true
+}

@@ -3,15 +3,17 @@ set -euo pipefail
 
 # One-command Cloudflare Worker + Durable Object SQLite deployer (Linux/macOS).
 # Supports CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID (env or masked prompt)
-# OR browser OAuth via `npx wrangler login`. Generates strong random secrets locally
-# and uploads them via `wrangler secret put` without writing secrets to git.
+# OR browser OAuth via `npx wrangler login`. Preserves existing secrets on redeploy
+# unless --rotate-secrets is passed.
 
 USE_BROWSER_LOGIN=false
+ROTATE_SECRETS=false
 DRY_RUN=false
 
 for arg in "$@"; do
   case "$arg" in
     --browser-login) USE_BROWSER_LOGIN=true ;;
+    --rotate-secrets) ROTATE_SECRETS=true ;;
     --dry-run) DRY_RUN=true ;;
     *) echo "Unknown argument: $arg" >&2; exit 2 ;;
   esac
@@ -27,11 +29,17 @@ echo "GatewayDir : $GATEWAY_DIR"
 if [[ "$DRY_RUN" == true ]]; then
   echo ""
   echo "[DRY RUN] Would authenticate via CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID or npx wrangler login"
-  echo "[DRY RUN] Would generate random MASTER_KEY, MCP_CLIENT_TOKEN, ADMIN_SECRET_PATH, ADMIN_PASSWORD"
+  echo "[DRY RUN] Would inspect existing secrets via \`wrangler secret list --format json\`."
+  if [[ "$ROTATE_SECRETS" == true ]]; then
+    echo "[DRY RUN] --rotate-secrets passed: would regenerate ALL 5 secrets."
+  else
+    echo "[DRY RUN] Would preserve existing secrets and generate ONLY missing secrets among:"
+  fi
+  echo "  - MASTER_KEY, MCP_CLIENT_TOKEN, NODE_BRIDGE_TOKEN, ADMIN_SECRET_PATH, ADMIN_PASSWORD"
   echo "[DRY RUN] Would run inside packages/gateway:"
   echo "  1. npx wrangler deploy (auto-provisions GatewayStateDO SQLite; zero KV)"
-  echo "  2. npx wrangler secret put MASTER_KEY / MCP_CLIENT_TOKEN / ADMIN_SECRET_PATH / ADMIN_PASSWORD"
-  echo "  3. Print MCP Endpoint URL, /admin URL, and credentials ONCE on screen."
+  echo "  2. printf '%s' <val> | npx wrangler secret put <key>"
+  echo "  3. Print MCP Endpoint URL, /admin URL, and ONLY newly generated credentials."
   exit 0
 fi
 
@@ -52,35 +60,79 @@ elif [[ -z "${CLOUDFLARE_API_TOKEN:-}" ]]; then
     npx wrangler login
   else
     export CLOUDFLARE_API_TOKEN="$TOKEN_INPUT"
-    if [[ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]]; then
-      read -r -p "CLOUDFLARE_ACCOUNT_ID: " ACCT_INPUT
-      export CLOUDFLARE_ACCOUNT_ID="$ACCT_INPUT"
-    fi
   fi
 fi
 
-MASTER_KEY="$(node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))")"
-MCP_CLIENT_TOKEN="$(node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))")"
-ADMIN_SECRET_PATH="$(node -e "console.log(require('node:crypto').randomBytes(16).toString('hex'))")"
-ADMIN_PASSWORD="$(node -e "console.log(require('node:crypto').randomBytes(24).toString('base64url'))")"
+# Always validate/prompt CLOUDFLARE_ACCOUNT_ID independently when using API token auth
+if [[ -n "${CLOUDFLARE_API_TOKEN:-}" && -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]]; then
+  read -r -p "CLOUDFLARE_ACCOUNT_ID: " ACCT_INPUT
+  export CLOUDFLARE_ACCOUNT_ID="$ACCT_INPUT"
+fi
 
 DEPLOY_OUT="$(npx wrangler deploy 2>&1)"
 echo "$DEPLOY_OUT"
 WORKER_URL="$(echo "$DEPLOY_OUT" | grep -Eo 'https://[a-zA-Z0-9.-]+\.workers\.dev' | head -n 1 || true)"
 WORKER_URL="${WORKER_URL:-https://<your-worker>.workers.dev}"
 
-printf '%s' "$MASTER_KEY" | npx wrangler secret put MASTER_KEY >/dev/null
-printf '%s' "$MCP_CLIENT_TOKEN" | npx wrangler secret put MCP_CLIENT_TOKEN >/dev/null
-printf '%s' "$ADMIN_SECRET_PATH" | npx wrangler secret put ADMIN_SECRET_PATH >/dev/null
-printf '%s' "$ADMIN_PASSWORD" | npx wrangler secret put ADMIN_PASSWORD >/dev/null
+EXISTING_SECRETS=""
+if [[ "$ROTATE_SECRETS" != true ]]; then
+  LIST_RAW="$(npx wrangler secret list --format json 2>/dev/null || true)"
+  if [[ -n "$LIST_RAW" ]]; then
+    EXISTING_SECRETS="$(printf '%s' "$LIST_RAW" | node -e '
+      const raw = require("fs").readFileSync(0, "utf8");
+      const arr = JSON.parse(raw);
+      if (!Array.isArray(arr)) process.exit(1);
+      for (const item of arr) {
+        if (item && typeof item.name === "string") console.log(item.name);
+      }
+    ')"
+  fi
+fi
+
+has_secret() {
+  local target="$1"
+  [[ -n "$EXISTING_SECRETS" ]] && printf '%s\n' "$EXISTING_SECRETS" | grep -Fxq "$target"
+}
+
+gen_val() {
+  local kind="$1"
+  case "$kind" in
+    MASTER_KEY) node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))" ;;
+    MCP_CLIENT_TOKEN|NODE_BRIDGE_TOKEN) node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))" ;;
+    ADMIN_SECRET_PATH) node -e "console.log(require('node:crypto').randomBytes(16).toString('hex'))" ;;
+    ADMIN_PASSWORD) node -e "console.log(require('node:crypto').randomBytes(24).toString('base64url'))" ;;
+  esac
+}
+
+NEW_REPORT=""
+NEW_ADMIN_PATH=""
+for key in MASTER_KEY MCP_CLIENT_TOKEN NODE_BRIDGE_TOKEN ADMIN_SECRET_PATH ADMIN_PASSWORD; do
+  if [[ "$ROTATE_SECRETS" != true ]] && has_secret "$key"; then
+    echo "  [KEEP] Secret already set: $key"
+    continue
+  fi
+  val="$(gen_val "$key")"
+  printf '%s' "$val" | npx wrangler secret put "$key" >/dev/null
+  echo "  [OK]   Secret uploaded: $key"
+  NEW_REPORT="${NEW_REPORT}    $(printf '%-18s: %s' "$key" "$val")"$'\n'
+  if [[ "$key" == "ADMIN_SECRET_PATH" ]]; then
+    NEW_ADMIN_PATH="$val"
+  fi
+done
 
 echo ""
 echo "================================================================"
-echo "DEPLOYMENT COMPLETE — SAVE THESE CREDENTIALS NOW (shown once):"
+echo "DEPLOYMENT COMPLETE:"
 echo "  MCP Endpoint URL  : ${WORKER_URL}/mcp"
-echo "  Admin UI URL      : ${WORKER_URL}/${ADMIN_SECRET_PATH}/admin"
-echo "  MCP_CLIENT_TOKEN  : ${MCP_CLIENT_TOKEN}"
-echo "  ADMIN_PASSWORD    : ${ADMIN_PASSWORD}"
-echo "  ADMIN_SECRET_PATH : ${ADMIN_SECRET_PATH}"
-echo "  MASTER_KEY        : ${MASTER_KEY}"
+if [[ -n "$NEW_ADMIN_PATH" ]]; then
+  echo "  Admin UI URL      : ${WORKER_URL}/${NEW_ADMIN_PATH}/admin"
+else
+  echo "  Admin UI URL      : ${WORKER_URL}/<existing ADMIN_SECRET_PATH>/admin"
+fi
+if [[ -z "$NEW_REPORT" ]]; then
+  echo "  All 5 secrets were preserved (pass --rotate-secrets to rotate)."
+else
+  echo "  NEWLY GENERATED SECRETS (save now — shown once):"
+  printf '%s' "$NEW_REPORT"
+fi
 echo "================================================================"

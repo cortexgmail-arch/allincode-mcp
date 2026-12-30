@@ -7,6 +7,8 @@
 .DESCRIPTION
     Set $env:CLOUDFLARE_TUNNEL_TOKEN in your shell or Windows user environment
     before running (never hardcode real tunnel tokens in scripts or git).
+    Passes the token via the TUNNEL_TOKEN environment variable (never --token on CLI)
+    and places --protocol, --ha-connections, and --retries strictly before `run`.
 
 .EXAMPLE
     .\scripts\setup-tunnel-windows.ps1 -DryRun
@@ -53,18 +55,14 @@ if (-not [string]::IsNullOrWhiteSpace($ConfigFile)) {
     $ResolvedCfg = (Resolve-Path -LiteralPath $ConfigFile).Path
     $tunnelArgs = @('tunnel', '--config', $ResolvedCfg, '--protocol', $Protocol, '--ha-connections', "$HaConnections", '--retries', "$Retries", 'run')
 } else {
-    if ($DryRun) {
-        $tunnelArgs = @('tunnel', 'run', '--protocol', $Protocol, '--ha-connections', "$HaConnections", '--retries', "$Retries", '--url', $LocalOrigin, '--token', '<CLOUDFLARE_TUNNEL_TOKEN>')
-    } else {
-        if ([string]::IsNullOrWhiteSpace($env:CLOUDFLARE_TUNNEL_TOKEN)) {
-            throw 'CLOUDFLARE_TUNNEL_TOKEN environment variable is required (or pass -DryRun).'
-        }
-        $tunnelArgs = @('tunnel', 'run', '--protocol', $Protocol, '--ha-connections', "$HaConnections", '--retries', "$Retries", '--url', $LocalOrigin, '--token', $env:CLOUDFLARE_TUNNEL_TOKEN)
+    if (-not $DryRun -and [string]::IsNullOrWhiteSpace($env:CLOUDFLARE_TUNNEL_TOKEN) -and [string]::IsNullOrWhiteSpace($env:TUNNEL_TOKEN)) {
+        throw 'CLOUDFLARE_TUNNEL_TOKEN (or TUNNEL_TOKEN) environment variable is required (or pass -DryRun).'
     }
+    $tunnelArgs = @('tunnel', '--protocol', $Protocol, '--ha-connections', "$HaConnections", '--retries', "$Retries", 'run', '--url', $LocalOrigin)
 }
 
 if ($DryRun) {
-    Write-Host "`n[DRY RUN] Would execute:"
+    Write-Host "`n[DRY RUN] Would set TUNNEL_TOKEN=<from CLOUDFLARE_TUNNEL_TOKEN env> and execute:"
     Write-Host "  `"$CloudflaredExe`" $($tunnelArgs -join ' ')"
     Write-Host "`nCloudflare Zero Trust setup checklist:"
     Write-Host '  1. Create a remotely-managed Tunnel in Cloudflare Zero Trust -> Networks -> Tunnels.'
@@ -75,5 +73,17 @@ if ($DryRun) {
 }
 
 Write-Host "`nStarting outbound tunnel (Ctrl+C to stop)..."
-& $CloudflaredExe @tunnelArgs
-exit $LASTEXITCODE
+$prevTunnelToken = $env:TUNNEL_TOKEN
+try {
+    if ([string]::IsNullOrWhiteSpace($ConfigFile) -and [string]::IsNullOrWhiteSpace($env:TUNNEL_TOKEN)) {
+        $env:TUNNEL_TOKEN = $env:CLOUDFLARE_TUNNEL_TOKEN
+    }
+    & $CloudflaredExe @tunnelArgs
+    exit $LASTEXITCODE
+} finally {
+    if ($null -eq $prevTunnelToken) {
+        Remove-Item Env:TUNNEL_TOKEN -ErrorAction SilentlyContinue
+    } else {
+        $env:TUNNEL_TOKEN = $prevTunnelToken
+    }
+}

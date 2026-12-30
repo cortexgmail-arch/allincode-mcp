@@ -519,6 +519,33 @@ async function probeSingleEndpoint(
     return initResp;
   }
 
+  // Send best-effort notifications/initialized for strict Streamable HTTP servers (e.g., Serena 2.1+)
+  if (!isPollEndpointUrl(endpointUrl)) {
+    const notifHeaders: Record<string, string> = {
+      ...authHeaders,
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      "MCP-Protocol-Version": DEFAULT_MCP_PROTOCOL_VERSION
+    };
+    if (initResp.sessionId) {
+      notifHeaders["Mcp-Session-Id"] = initResp.sessionId;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      await fetch(endpointUrl, {
+        method: "POST",
+        headers: notifHeaders,
+        body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} }),
+        signal: controller.signal
+      });
+    } catch {
+      // Non-fatal; proceed to tools/list
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   const listResp = await sendUpstreamMcpRpc(
     endpointUrl,
     authHeaders,
@@ -658,7 +685,7 @@ export function injectNodeIdIntoToolSchema(tool: McpTool): McpTool {
 }
 
 /**
- * Checks whether a local tool (or any tool routed to CBM's `/cbm/mcp` endpoint)
+ * Checks whether a local tool (or any tool routed to CBM or Serena endpoints)
  * is disabled by DO SQLite `local_tool_policies`.
  */
 export function findDisablingLocalPolicy(
@@ -670,10 +697,19 @@ export function findDisablingLocalPolicy(
   if (direct && !direct.enabled) {
     return direct.tool_key;
   }
-  if (subEndpointUrl && subEndpointUrl.replace(/\/+$/, "").endsWith("/cbm/mcp")) {
-    const cbmPolicy = store.getLocalToolPolicy("cbm");
-    if (cbmPolicy && !cbmPolicy.enabled) {
-      return cbmPolicy.tool_key;
+  if (subEndpointUrl) {
+    const clean = subEndpointUrl.trim().toLowerCase().replace(/\/+$/, "");
+    if (clean.endsWith("/cbm/mcp") || clean === "poll://local-cbm") {
+      const cbmPolicy = store.getLocalToolPolicy("cbm");
+      if (cbmPolicy && !cbmPolicy.enabled) {
+        return cbmPolicy.tool_key;
+      }
+    }
+    if (clean.endsWith("/serena/mcp") || clean === "poll://local-serena") {
+      const serenaPolicy = store.getLocalToolPolicy("serena");
+      if (serenaPolicy && !serenaPolicy.enabled) {
+        return serenaPolicy.tool_key;
+      }
     }
   }
   return null;
@@ -782,6 +818,7 @@ export async function forwardUpstreamToolCall(options: {
   authHeaders: Record<string, string>;
   toolName: string;
   toolArgs: Record<string, unknown>;
+  rpcMeta?: Record<string, unknown>;
   allowLoopbackDev: boolean;
   circuitBreakers?: CircuitBreakerRegistry;
   retryable?: boolean;
@@ -806,18 +843,24 @@ export async function forwardUpstreamToolCall(options: {
     }
   }
 
+  const rpcParams: Record<string, unknown> = {
+    name: options.toolName,
+    arguments: options.toolArgs
+  };
+  if (options.rpcMeta && Object.keys(options.rpcMeta).length > 0) {
+    rpcParams._meta = options.rpcMeta;
+  }
+
   const rpcRes = await sendUpstreamMcpRpc(
     options.endpointUrl,
     options.authHeaders,
     "tools/call",
-    {
-      name: options.toolName,
-      arguments: options.toolArgs
-    },
+    rpcParams,
     TOOLS_CALL_TIMEOUT_MS,
     null,
     {
-      retryable: options.retryable === true,
+      // Never blindly auto-retry heavy `verify_project` calls on timeout
+      retryable: options.retryable === true && options.toolName !== "verify_project",
       ...(options.retrySleepFn ? { sleepFn: options.retrySleepFn } : {}),
       ...(options.retryJitterFn ? { jitterFn: options.retryJitterFn } : {})
     }

@@ -4,10 +4,15 @@ set -euo pipefail
 # Zero Trust outbound Cloudflare Tunnel launcher for Linux VPS.
 # Forwards strictly to local loopback http://127.0.0.1:8788 (zero open inbound ports).
 #
+# Passes the tunnel token via TUNNEL_TOKEN env var (never --token on CLI)
+# and places --protocol, --ha-connections, and --retries strictly before `run`.
+#
 # Usage:
 #   ./scripts/setup-tunnel-linux.sh --dry-run
 #   CLOUDFLARE_TUNNEL_TOKEN="<token>" ./scripts/setup-tunnel-linux.sh
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 LOCAL_ORIGIN="${LOCAL_ORIGIN:-http://127.0.0.1:8788}"
 PROTOCOL="${CLOUDFLARED_PROTOCOL:-http2}"
 HA_CONNECTIONS="${CLOUDFLARED_HA_CONNECTIONS:-4}"
@@ -55,10 +60,18 @@ if [[ ! "$LOCAL_ORIGIN" =~ ^http://127\.0\.0\.1:[0-9]+$ ]]; then
   exit 2
 fi
 
+CLOUDFLARED_BIN=""
+if [[ -x "$REPO_ROOT/tools/bin/cloudflared" ]]; then
+  CLOUDFLARED_BIN="$REPO_ROOT/tools/bin/cloudflared"
+else
+  CLOUDFLARED_BIN="$(command -v cloudflared || true)"
+fi
+
 if [[ "$PRINT_SYSTEMD" == true ]]; then
-  cat <<'EOF'
+  UNIT_BIN="${CLOUDFLARED_BIN:-$REPO_ROOT/tools/bin/cloudflared}"
+  cat <<EOF
 # Save to /etc/systemd/system/allincode-cloudflared.service
-# Store CLOUDFLARE_TUNNEL_TOKEN inside /etc/allincode/cloudflared.env (chmod 600, root-owned).
+# Store TUNNEL_TOKEN=<your-token> inside /etc/allincode/cloudflared.env (chmod 600, root-owned).
 [Unit]
 Description=AllInCode MCP Zero Trust Cloudflare Tunnel
 After=network-online.target
@@ -67,7 +80,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=/etc/allincode/cloudflared.env
-ExecStart=/usr/local/bin/cloudflared tunnel run --protocol http2 --ha-connections 4 --retries 0 --url http://127.0.0.1:8788 --token ${CLOUDFLARE_TUNNEL_TOKEN}
+ExecStart=$UNIT_BIN tunnel --protocol $PROTOCOL --ha-connections $HA_CONNECTIONS --retries $RETRIES run --url $LOCAL_ORIGIN
 Restart=always
 RestartSec=5
 NoNewPrivileges=true
@@ -80,26 +93,28 @@ EOF
   exit 0
 fi
 
-CLOUDFLARED_BIN="$(command -v cloudflared || true)"
 if [[ -z "$CLOUDFLARED_BIN" ]]; then
   if [[ "$DRY_RUN" == true ]]; then
-    CLOUDFLARED_BIN="/usr/local/bin/cloudflared"
+    CLOUDFLARED_BIN="$REPO_ROOT/tools/bin/cloudflared"
   else
-    echo "cloudflared binary not found on PATH." >&2
+    echo "cloudflared binary not found at $REPO_ROOT/tools/bin/cloudflared or on PATH." >&2
     exit 1
   fi
 fi
 
 if [[ "$DRY_RUN" == true ]]; then
-  echo "[DRY RUN] Would execute:"
-  echo "  $CLOUDFLARED_BIN tunnel run --protocol $PROTOCOL --ha-connections $HA_CONNECTIONS --retries $RETRIES --url $LOCAL_ORIGIN --token <CLOUDFLARE_TUNNEL_TOKEN>"
+  echo "[DRY RUN] Would export TUNNEL_TOKEN=<from CLOUDFLARE_TUNNEL_TOKEN env> and execute:"
+  echo "  $CLOUDFLARED_BIN tunnel --protocol $PROTOCOL --ha-connections $HA_CONNECTIONS --retries $RETRIES run --url $LOCAL_ORIGIN"
   echo "Tip: pass --print-systemd to emit the hardened systemd unit template."
   exit 0
 fi
 
-if [[ -z "${CLOUDFLARE_TUNNEL_TOKEN:-}" ]]; then
-  echo "CLOUDFLARE_TUNNEL_TOKEN environment variable is required (or pass --dry-run)." >&2
-  exit 1
+if [[ -z "${TUNNEL_TOKEN:-}" ]]; then
+  if [[ -z "${CLOUDFLARE_TUNNEL_TOKEN:-}" ]]; then
+    echo "CLOUDFLARE_TUNNEL_TOKEN (or TUNNEL_TOKEN) environment variable is required (or pass --dry-run)." >&2
+    exit 1
+  fi
+  export TUNNEL_TOKEN="$CLOUDFLARE_TUNNEL_TOKEN"
 fi
 
-exec "$CLOUDFLARED_BIN" tunnel run --protocol "$PROTOCOL" --ha-connections "$HA_CONNECTIONS" --retries "$RETRIES" --url "$LOCAL_ORIGIN" --token "$CLOUDFLARE_TUNNEL_TOKEN"
+exec "$CLOUDFLARED_BIN" tunnel --protocol "$PROTOCOL" --ha-connections "$HA_CONNECTIONS" --retries "$RETRIES" run --url "$LOCAL_ORIGIN"

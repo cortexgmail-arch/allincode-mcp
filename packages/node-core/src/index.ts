@@ -18,7 +18,7 @@ export { resolveWorkspaceRoot, resolveJailedPath, toWorkspaceRelativePosix } fro
 export { listFsTree, readFileSafe, editFileSafe, sha256HexSync } from "./tools/fs-tools.js";
 export { searchCode } from "./tools/search.js";
 export { getNodeStatus, runSessionInit, loadLocalToolPolicies } from "./tools/session.js";
-export { JobManager, MAX_JOB_LOG_BYTES } from "./tools/jobs.js";
+export { JobManager, MAX_JOB_LOG_BYTES, buildJobArgsHashInput, safeUtf8SliceLength } from "./tools/jobs.js";
 export { verifyProject } from "./tools/verify.js";
 export { gitPushSafe, sanitizeGitOutput } from "./tools/git-push.js";
 export {

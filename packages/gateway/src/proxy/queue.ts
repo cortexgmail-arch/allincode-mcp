@@ -2,8 +2,10 @@ import { ERROR_CODES, GatewayError } from "@allincode/shared";
 import type { VaultKeyring } from "../crypto/vault.js";
 import type { GatewayStore } from "../do/store.js";
 import type { Env } from "../types.js";
+import { isToolAllowedInReadOnly } from "../security/auth.js";
 import {
   decryptConnectorHeaders,
+  findDisablingLocalPolicy,
   forwardUpstreamToolCall,
   parseCachedCatalog,
   resolveConnectorEndpoints,
@@ -71,6 +73,52 @@ export async function drainOfflineQueue(options: {
       continue;
     }
 
+    const catalog = parseCachedCatalog(connector.cached_tools_json);
+    const endpoints = resolveConnectorEndpoints(connector);
+    const endpointUrl = catalog.routes[item.tool_name] ?? endpoints[0]!;
+
+    // Enforce global Kill Switch, connector read_only, and local_tool_policies before dispatch
+    const cachedToolMeta = catalog.tools.find((t) => t.name === item.tool_name);
+    const isReadOnlyAllowed = isToolAllowedInReadOnly(
+      item.tool_name,
+      cachedToolMeta?.annotations,
+      connector.read_only_overrides
+    );
+    if (store.isKillSwitchActive() && !isReadOnlyAllowed) {
+      stillQueued++;
+      items.push({
+        id: item.id,
+        connector_id: item.connector_id,
+        tool_name: item.tool_name,
+        status: "queued",
+        error_text: "KILL_SWITCH_ACTIVE: Global kill switch is active."
+      });
+      continue;
+    }
+    if (connector.read_only && !isReadOnlyAllowed) {
+      stillQueued++;
+      items.push({
+        id: item.id,
+        connector_id: item.connector_id,
+        tool_name: item.tool_name,
+        status: "queued",
+        error_text: "READ_ONLY_BLOCKED: Connector is in read-only mode."
+      });
+      continue;
+    }
+    const disablingPolicy = findDisablingLocalPolicy(store, item.tool_name, endpointUrl);
+    if (disablingPolicy) {
+      stillQueued++;
+      items.push({
+        id: item.id,
+        connector_id: item.connector_id,
+        tool_name: item.tool_name,
+        status: "queued",
+        error_text: `TOOL_DISABLED_BY_POLICY: Disabled by local policy '${disablingPolicy}'.`
+      });
+      continue;
+    }
+
     store.updateOfflineQueueItem(item.id, { status: "dispatched" });
 
     let toolArgs: Record<string, unknown> = {};
@@ -98,10 +146,6 @@ export async function drainOfflineQueue(options: {
     // Never re-enqueue inside a drain dispatch
     delete toolArgs.queue_if_offline;
     delete toolArgs.node_id;
-
-    const catalog = parseCachedCatalog(connector.cached_tools_json);
-    const endpoints = resolveConnectorEndpoints(connector);
-    const endpointUrl = catalog.routes[item.tool_name] ?? endpoints[0]!;
 
     try {
       const authHeaders = await decryptConnectorHeaders(connector, keyring, headersCache);

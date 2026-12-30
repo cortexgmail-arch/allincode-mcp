@@ -4,11 +4,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ERROR_CODES, GatewayError } from "@allincode/shared";
+import { assertMountSafe } from "../runtime/docker-runtime.js";
 import { detectDockerBackend, type DockerBackend } from "../runtime/env-detect.js";
 import { resolveJailedPath, toWorkspaceRelativePosix } from "../security/workspace.js";
 import { sha256HexSync } from "./fs-tools.js";
 
 export const MAX_JOB_LOG_BYTES = 4 * 1024 * 1024;
+export const MAX_CONCURRENT_JOBS = 8;
+export const MAX_JOB_HISTORY = 200;
 const TRUNCATION_MARKER = "\n[...LOG TRUNCATED AT 4 MB...]\n";
 
 export type JobStatus = "running" | "completed" | "failed" | "stopped";
@@ -30,6 +33,8 @@ interface InternalJobRecord {
   child: ChildProcess | null;
   timeoutTimer: ReturnType<typeof setTimeout> | null;
   exitPromise: Promise<void>;
+  dockerBackend?: DockerBackend;
+  containerName?: string;
 }
 
 export interface JobRunInput {
@@ -111,8 +116,10 @@ function getDockerInvocation(
   backend: DockerBackend,
   jailedCwd: string,
   input: JobRunInput,
-  command: string
+  command: string,
+  containerName: string
 ): { file: string; args: string[]; detached: boolean } {
+  assertMountSafe(path.resolve(jailedCwd));
   const mountPath = backend.mode === "wsl" ? toWslMountPath(jailedCwd) : path.resolve(jailedCwd);
   const cpuCores = Math.min(Math.max(0.25, input.cpu_cores ?? 1), 16);
   const memoryMb = Math.min(Math.max(64, Math.trunc(input.memory_mb ?? 256)), 16384);
@@ -123,6 +130,10 @@ function getDockerInvocation(
     "run",
     "--rm",
     "--init",
+    "--name",
+    containerName,
+    "--user",
+    "1000:1000",
     "--cap-drop=ALL",
     "--security-opt=no-new-privileges:true",
     `--cpus=${cpuCores}`,
@@ -154,6 +165,48 @@ function getDockerInvocation(
   }
 
   return { file: "docker", args: dockerArgs, detached: process.platform !== "win32" };
+}
+
+function removeDockerContainerSync(backend: DockerBackend | undefined, containerName: string | undefined): void {
+  if (!backend || !containerName) {
+    return;
+  }
+  try {
+    if (backend.mode === "wsl") {
+      const wslArgs: string[] = [];
+      if (backend.wslDistro) wslArgs.push("-d", backend.wslDistro);
+      wslArgs.push("--");
+      if (backend.wslSudo) wslArgs.push("sudo", "-n");
+      wslArgs.push("docker", "rm", "-f", containerName);
+      spawnSync("wsl.exe", wslArgs, { windowsHide: true, stdio: "ignore", timeout: 5000 });
+    } else {
+      spawnSync("docker", ["rm", "-f", containerName], {
+        windowsHide: true,
+        stdio: "ignore",
+        timeout: 5000
+      });
+    }
+  } catch {
+    // Best-effort cleanup (container may already have exited via --rm)
+  }
+}
+
+export function buildJobArgsHashInput(
+  command: string,
+  relProjectDir: string,
+  timeoutSeconds: number,
+  input: JobRunInput
+): Record<string, unknown> {
+  return {
+    command,
+    project_dir: relProjectDir,
+    timeout_seconds: timeoutSeconds,
+    runtime: input.runtime ?? "native",
+    image: input.runtime === "docker" ? (input.image ?? "python:3.12-slim").trim() : null,
+    cpu_cores: input.runtime === "docker" ? (input.cpu_cores ?? 1) : null,
+    memory_mb: input.runtime === "docker" ? Math.trunc(input.memory_mb ?? 256) : null,
+    network_mode: input.runtime === "docker" ? (input.network_mode ?? "none") : null
+  };
 }
 
 function getShellInvocation(command: string): { file: string; args: string[]; detached: boolean } {
@@ -207,7 +260,7 @@ function killProcessTreeSync(child: ChildProcess | null, pid: number | null): vo
  * Slices a buffer without splitting a trailing multi-byte UTF-8 sequence
  * when more bytes remain to be read.
  */
-function safeUtf8SliceLength(buf: Buffer, hasMoreBytes: boolean): number {
+export function safeUtf8SliceLength(buf: Buffer, hasMoreBytes: boolean): number {
   if (!hasMoreBytes || buf.byteLength === 0) {
     return buf.byteLength;
   }
@@ -294,11 +347,7 @@ export class JobManager {
     const timeoutSeconds = Math.min(Math.max(1, input.timeout_seconds ?? 120), 600);
     const scopeKey = `job_run:${input.request_id}`;
     const argsSha256 = sha256HexSync(
-      canonicalJson({
-        command,
-        project_dir: relProjectDir,
-        timeout_seconds: timeoutSeconds
-      })
+      canonicalJson(buildJobArgsHashInput(command, relProjectDir, timeoutSeconds, input))
     );
 
     const existingIdem = this.idempotency.get(scopeKey);
@@ -313,20 +362,36 @@ export class JobManager {
       return this.buildRunSnapshot(existingJob, true);
     }
 
+    let runningCount = 0;
+    for (const job of this.jobs.values()) {
+      if (job.status === "running") {
+        runningCount++;
+      }
+    }
+    if (runningCount >= MAX_CONCURRENT_JOBS) {
+      throw new GatewayError(
+        ERROR_CODES.INVALID_PARAMS,
+        `Concurrency limit reached (${MAX_CONCURRENT_JOBS} running jobs). Wait for a job to finish or call job_stop.`
+      );
+    }
+
     const jobId = `job_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const logPath = path.join(this.logDir, `${jobId}.log`);
     fs.writeFileSync(logPath, Buffer.alloc(0));
 
     let shell: { file: string; args: string[]; detached: boolean };
+    let dockerBackend: DockerBackend | undefined;
+    let containerName: string | undefined;
     if (input.runtime === "docker") {
-      const backend = await detectDockerBackend();
-      if (!backend.available) {
+      dockerBackend = await detectDockerBackend();
+      if (!dockerBackend.available) {
         throw new GatewayError(
           ERROR_CODES.INVALID_PARAMS,
           "Docker daemon is not available on host or WSL2. Use runtime='native' or start Docker."
         );
       }
-      shell = getDockerInvocation(backend, jailedCwd, input, command);
+      containerName = `allincode-job-${jobId.replace(/[^a-zA-Z0-9_.-]/g, "")}`;
+      shell = getDockerInvocation(dockerBackend, jailedCwd, input, command, containerName);
     } else {
       shell = getShellInvocation(command);
     }
@@ -360,30 +425,32 @@ export class JobManager {
       endedAt: null,
       child,
       timeoutTimer: null,
-      exitPromise
+      exitPromise,
+      ...(dockerBackend ? { dockerBackend } : {}),
+      ...(containerName ? { containerName } : {})
     };
 
+    const markerBuf = Buffer.from(TRUNCATION_MARKER, "utf8");
+    const maxBodyBytes = MAX_JOB_LOG_BYTES - markerBuf.byteLength;
     const appendChunk = (chunk: Buffer): void => {
       if (record.truncated || chunk.byteLength === 0) {
         return;
       }
-      const remaining = MAX_JOB_LOG_BYTES - record.totalBytes;
-      if (remaining <= 0) {
-        record.truncated = true;
-        return;
-      }
-      if (chunk.byteLength <= remaining) {
+      const remainingBody = maxBodyBytes - record.totalBytes;
+      if (chunk.byteLength <= remainingBody) {
         fs.appendFileSync(record.logPath, chunk);
         record.totalBytes += chunk.byteLength;
       } else {
-        const marker = Buffer.from(TRUNCATION_MARKER, "utf8");
-        const keep = Math.max(0, remaining - marker.byteLength);
+        const keep = Math.max(0, remainingBody);
         if (keep > 0) {
-          fs.appendFileSync(record.logPath, chunk.subarray(0, keep));
-          record.totalBytes += keep;
+          const safeLen = safeUtf8SliceLength(chunk.subarray(0, keep), true);
+          if (safeLen > 0) {
+            fs.appendFileSync(record.logPath, chunk.subarray(0, safeLen));
+            record.totalBytes += safeLen;
+          }
         }
-        fs.appendFileSync(record.logPath, marker);
-        record.totalBytes += marker.byteLength;
+        fs.appendFileSync(record.logPath, markerBuf);
+        record.totalBytes += markerBuf.byteLength;
         record.truncated = true;
       }
     };
@@ -424,9 +491,11 @@ export class JobManager {
         record.timedOut = true;
         appendChunk(Buffer.from(`\n[job timed out after ${timeoutSeconds}s]\n`, "utf8"));
         killProcessTreeSync(record.child, record.pid);
+        removeDockerContainerSync(record.dockerBackend, record.containerName);
       }
     }, timeoutSeconds * 1000);
 
+    this.pruneHistory();
     this.jobs.set(jobId, record);
     this.idempotency.set(scopeKey, { argsSha256, jobId });
 
@@ -517,6 +586,7 @@ export class JobManager {
         record.timeoutTimer = null;
       }
       killProcessTreeSync(record.child, record.pid);
+      removeDockerContainerSync(record.dockerBackend, record.containerName);
       let timer: ReturnType<typeof setTimeout> | null = null;
       await Promise.race([
         record.exitPromise,
@@ -550,12 +620,36 @@ export class JobManager {
       if (record.status === "running") {
         record.status = "stopped";
         killProcessTreeSync(record.child, record.pid);
+        removeDockerContainerSync(record.dockerBackend, record.containerName);
       }
     }
     try {
       fs.rmSync(this.logDir, { recursive: true, force: true });
     } catch {
       // Best-effort temp cleanup
+    }
+  }
+
+  private pruneHistory(): void {
+    if (this.jobs.size < MAX_JOB_HISTORY) {
+      return;
+    }
+    for (const [id, rec] of this.jobs.entries()) {
+      if (this.jobs.size < MAX_JOB_HISTORY) {
+        break;
+      }
+      if (rec.status === "running") {
+        continue;
+      }
+      this.jobs.delete(id);
+      this.idempotency.delete(`job_run:${rec.requestId}`);
+      try {
+        if (fs.existsSync(rec.logPath)) {
+          fs.unlinkSync(rec.logPath);
+        }
+      } catch {
+        // Best-effort log cleanup
+      }
     }
   }
 }

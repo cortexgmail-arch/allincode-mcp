@@ -41,10 +41,10 @@ Local / VPS Node (127.0.0.1:8788, never 0.0.0.0)
 | --- | ---: | ---: | ---: |
 | `git clone` (source & docs) | `< 2 MB` | `< 5 MB` | `< 10 sec` |
 | `npm install` + build (`wrangler`, `vitest`, `zod`, `@modelcontextprotocol/sdk`) | `~80–120 MB` | `~250–350 MB` | `1–3 min` |
-| Native binaries (`cloudflared`, `mcp-proxy`, `codebase-memory-mcp`, `ast-grep`) | `~150–230 MB` | `~450–500 MB` | `1–3 min` |
-| **Total (default stack)** | **`~230–350 MB`** | **`~700 MB – 1 GB`** | **`3–8 min`** |
+| Native binaries (`cloudflared`, `mcp-proxy`, `codebase-memory-mcp`, `ast-grep`, `ripgrep`, `uv`) | `~160–250 MB` | `~460–530 MB` | `1–3 min` |
+| **Total (default stack)** | **`~240–370 MB`** | **`~710 MB – 1 GB`** | **`3–8 min`** |
 
-*(Optional `Serena` LSP adds language-server runtime RAM/disk depending on enabled languages.)*
+*(Serena LSP is installed by default via `uv` unless `-SkipSerena` / `--skip-serena` is passed; language-server runtime RAM/disk depends on enabled languages.)*
 
 ---
 
@@ -57,16 +57,18 @@ cd allincode-mcp
 ```
 
 ### 2. One-Command Local Install
+Installs npm dependencies, builds in dependency order (`shared → node-core → gateway`), downloads & SHA-256 verifies all companion binaries (`cloudflared`, `mcp-proxy`, `codebase-memory-mcp`, `ast-grep`, `rg`, `uv`), generates a random `LOCAL_PROXY_AUTH_TOKEN` for `configs/mcp-proxy.local.json`, installs Serena LSP by default, and compiles the native Windows System Tray supervisor (`tools/bin/AllInCodeTray.exe` + `AllInCode MCP Tray.lnk`):
+
 **Windows (PowerShell 5.1):**
 ```powershell
 .\scripts\install.ps1
-# Optional: add Serena LSP
-# .\scripts\install.ps1 -WithSerena
+# Optional: skip Serena LSP
+# .\scripts\install.ps1 -SkipSerena
 ```
 **Linux / macOS:**
 ```bash
 ./scripts/install.sh
-# Optional: ./scripts/install.sh --with-serena
+# Optional: ./scripts/install.sh --skip-serena
 ```
 
 ### 3. One-Command Cloudflare Deploy
@@ -97,7 +99,9 @@ Self-contained zero-CDN Vanilla HTML/CSS/JS protected by Cloudflare Access or HM
 
 ## Unstable, Slow & Flaky Internet Resilience
 
-- **HTTP/2 Redundant Tunnel:** `setup-tunnel-windows.ps1` and `setup-tunnel-linux.sh` default to `--protocol http2 --ha-connections 4 --retries 0` to survive UDP/QUIC throttling and packet loss.
+- **HTTP/2 Redundant Tunnel:** `setup-tunnel-windows.ps1` and `setup-tunnel-linux.sh` default to `cloudflared tunnel --protocol http2 --ha-connections 4 --retries 0 run --url http://127.0.0.1:8788` (token passed via `TUNNEL_TOKEN` env var) to survive UDP/QUIC throttling and packet loss.
+- **HTTPS-443 Outbound Poll Bridge:** `scripts/poll-bridge.mjs` runs 4 concurrent outbound HTTPS pollers against `/node-poll/*` for networks where `cloudflared` tunnels are blocked, forwarding `LOCAL_PROXY_AUTH_TOKEN` when configured.
+- **Windows System Tray Supervisor:** `AllInCodeTray.exe` (compiled via built-in .NET `csc.exe`, ~21 KB, zero Electron) runs `mcp-proxy`, `Serena`, and `poll-bridge.mjs` completely hidden with a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object so exiting guarantees zero orphan processes. Optional `Start with Windows` toggle is **OFF by default**.
 - **Safe Adaptive Retry with Jitter:** Transient `502`/`503`/`504` and network/timeout errors retry up to 2 times (`~250 ms` → `~750 ms`) **only** on read-only tools (`readOnlyHint: true`) or calls carrying a `request_id` — never auto-retrying non-idempotent mutations.
 - **Per-Connector Circuit Breaker:** Opens after 3 consecutive network/timeout failures for `20 s` (fast-failing with `NODE_OFFLINE` in `< 5 ms`), then probes once in `HALF_OPEN`.
 - **Automatic `job_id` Owner Routing:** `job_logs` and `job_stop` automatically route to the tunnel node that owns `job_id` even when `node_id` is omitted.
@@ -110,4 +114,4 @@ Self-contained zero-CDN Vanilla HTML/CSS/JS protected by Cloudflare Access or HM
 
 - **Core Monorepo:** [MIT License](LICENSE) — safe for personal, team, and commercial BYO-Account SaaS deployments.
 - **Bundled / Referenced Tools:** `cloudflared` (Apache-2.0), `tbxark/mcp-proxy` (MIT), `codebase-memory-mcp` (MIT), `ripgrep` (MIT/Unlicense), `ast-grep` (MIT).
-- **Optional External Add-on:** `Serena` (`GPL-3.0-or-later`) is **not** bundled; users may optionally install it separately as an external process via `-WithSerena` / `--with-serena`.
+- **Optional / External Add-on & Sandbox Image:** `Serena` (`GPL-3.0-or-later`) is **not** bundled in the repository; it is installed separately as an external process by default unless `-SkipSerena` / `--skip-serena` is passed. `docker/Dockerfile.devnode` provides the lightweight **Python sandbox image** for `v1.0.0` (add Rust/Node/CBM toolchains separately if needed inside containers).

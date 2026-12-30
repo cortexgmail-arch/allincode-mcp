@@ -3,13 +3,14 @@
 .SYNOPSIS
     One-command Cloudflare Worker + Durable Object SQLite deployer (Windows PowerShell 5.1).
     Supports CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID (env or masked prompt)
-    OR browser OAuth via `npx wrangler login`. Generates strong random secrets locally
-    and pushes them via `wrangler secret put` without writing secrets to git.
+    OR browser OAuth via `npx wrangler login`. Preserves existing secrets on redeploy
+    unless -RotateSecrets is passed, and pipes secrets without trailing CRLF.
 #>
 
 [CmdletBinding()]
 param(
     [switch]$UseBrowserLogin,
+    [switch]$RotateSecrets,
     [switch]$DryRun
 )
 
@@ -47,6 +48,42 @@ function ConvertFrom-SecureStringPlain {
     finally { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }
 }
 
+function Put-WranglerSecretNoNewline {
+    param(
+        [string]$WranglerJs,
+        [string]$WorkingDir,
+        [string]$SecretName,
+        [string]$SecretValue
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = 'node.exe'
+    $psi.Arguments = "`"$WranglerJs`" secret put $SecretName"
+    $psi.WorkingDirectory = $WorkingDir
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    if (-not $proc.Start()) {
+        throw "Failed to start node.exe for wrangler secret put $SecretName"
+    }
+    $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($SecretValue)
+    $proc.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+    $proc.StandardInput.BaseStream.Flush()
+    $proc.StandardInput.Close()
+    $stdout = $proc.StandardOutput.ReadToEnd()
+    $stderr = $proc.StandardError.ReadToEnd()
+    $proc.WaitForExit()
+    if ($proc.ExitCode -ne 0) {
+        if ($stdout) { Write-Host $stdout }
+        if ($stderr) { Write-Host $stderr }
+        throw "Failed to upload secret '$SecretName' (exit $($proc.ExitCode))."
+    }
+}
+
 Write-Host '=== AllInCode One-Command Cloudflare Deployer (Windows) ==='
 Write-Host "GatewayDir : $GatewayDir"
 
@@ -57,15 +94,21 @@ if ($DryRun) {
     } else {
         Write-Host '  CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID env vars (or masked prompt), fallback npx wrangler login'
     }
-    Write-Host "`n[DRY RUN] Would generate cryptographically random values for:"
+    Write-Host "`n[DRY RUN] Would inspect existing Worker secrets via `wrangler secret list`."
+    if ($RotateSecrets) {
+        Write-Host '[DRY RUN] -RotateSecrets passed: would regenerate and overwrite ALL 5 secrets:'
+    } else {
+        Write-Host '[DRY RUN] Would preserve existing secrets and generate ONLY missing secrets among:'
+    }
     Write-Host '  - MASTER_KEY (32-byte base64)'
     Write-Host '  - MCP_CLIENT_TOKEN (32-byte base64url)'
+    Write-Host '  - NODE_BRIDGE_TOKEN (32-byte base64url)'
     Write-Host '  - ADMIN_SECRET_PATH (16-byte hex)'
     Write-Host '  - ADMIN_PASSWORD (24-byte base64url)'
     Write-Host "`n[DRY RUN] Would run inside packages/gateway:"
-    Write-Host '  1. npx wrangler deploy  (auto-provisions GatewayStateDO SQLite; zero KV)'
-    Write-Host '  2. npx wrangler secret put MASTER_KEY / MCP_CLIENT_TOKEN / ADMIN_SECRET_PATH / ADMIN_PASSWORD'
-    Write-Host '  3. Print MCP URL, /admin URL, and credentials ONCE on screen (never saved to git).'
+    Write-Host '  1. node wrangler.js deploy  (auto-provisions GatewayStateDO SQLite; zero KV)'
+    Write-Host '  2. node wrangler.js secret put <key>  (stdin without trailing CRLF)'
+    Write-Host '  3. Print MCP URL, /admin URL, and ONLY newly generated credentials ONCE.'
     exit 0
 }
 
@@ -87,16 +130,13 @@ try {
             if ($LASTEXITCODE -ne 0) { throw 'wrangler login failed.' }
         } else {
             $env:CLOUDFLARE_API_TOKEN = $plainToken
-            if ([string]::IsNullOrWhiteSpace($env:CLOUDFLARE_ACCOUNT_ID)) {
-                $env:CLOUDFLARE_ACCOUNT_ID = Read-Host 'CLOUDFLARE_ACCOUNT_ID'
-            }
         }
     }
 
-    $masterKey = New-RandomBase64 -Bytes 32
-    $mcpToken = New-RandomBase64Url -Bytes 32
-    $secretPath = New-RandomHex -Bytes 16
-    $adminPassword = New-RandomBase64Url -Bytes 24
+    # Always validate/prompt CLOUDFLARE_ACCOUNT_ID independently when using API token auth
+    if (-not [string]::IsNullOrWhiteSpace($env:CLOUDFLARE_API_TOKEN) -and [string]::IsNullOrWhiteSpace($env:CLOUDFLARE_ACCOUNT_ID)) {
+        $env:CLOUDFLARE_ACCOUNT_ID = Read-Host 'CLOUDFLARE_ACCOUNT_ID'
+    }
 
     $wranglerJs = Join-Path $RepoRoot 'node_modules\wrangler\bin\wrangler.js'
     if (-not (Test-Path -LiteralPath $wranglerJs)) {
@@ -126,37 +166,68 @@ try {
     }
     if (-not $workerUrl) { $workerUrl = 'https://<your-worker>.workers.dev' }
 
-    Write-Host "`n[2/2] Uploading encrypted Worker secrets..."
-    $secrets = @{
-        MASTER_KEY        = $masterKey
-        MCP_CLIENT_TOKEN  = $mcpToken
-        ADMIN_SECRET_PATH = $secretPath
-        ADMIN_PASSWORD    = $adminPassword
-    }
-    foreach ($key in $secrets.Keys) {
+    # Inspect existing secrets so redeploys never clobber MASTER_KEY or tokens
+    $existingSecrets = New-Object 'System.Collections.Generic.HashSet[string]'
+    if (-not $RotateSecrets) {
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            $secOut = $secrets[$key] | & node.exe $wranglerJs secret put $key 2>&1
-            $secExit = $LASTEXITCODE
+            $listRaw = (& node.exe $wranglerJs secret list --format json 2>$null | Out-String)
+            $listExit = $LASTEXITCODE
         } finally {
             $ErrorActionPreference = $prevEap
         }
-        if ($secExit -ne 0) {
-            $secOut | ForEach-Object { Write-Host $_ }
-            throw "Failed to upload secret '$key'."
+        if ($listExit -eq 0 -and -not [string]::IsNullOrWhiteSpace($listRaw)) {
+            try {
+                $parsed = $listRaw | ConvertFrom-Json
+                foreach ($item in @($parsed)) {
+                    if ($null -ne $item.PSObject.Properties['name'] -and -not [string]::IsNullOrWhiteSpace([string]$item.name)) {
+                        [void]$existingSecrets.Add([string]$item.name)
+                    }
+                }
+            } catch {
+                Write-Warning 'Could not parse `wrangler secret list --format json`; refusing to overwrite unknown secrets.'
+                throw 'Aborting secret upload to protect existing secrets. Re-run with -RotateSecrets to intentionally rotate all secrets.'
+            }
         }
-        Write-Host "  [OK] Secret uploaded: $key"
+    }
+
+    Write-Host "`n[2/2] Checking & uploading Worker secrets..."
+    $generators = [ordered]@{
+        MASTER_KEY        = { New-RandomBase64 -Bytes 32 }
+        MCP_CLIENT_TOKEN  = { New-RandomBase64Url -Bytes 32 }
+        NODE_BRIDGE_TOKEN = { New-RandomBase64Url -Bytes 32 }
+        ADMIN_SECRET_PATH = { New-RandomHex -Bytes 16 }
+        ADMIN_PASSWORD    = { New-RandomBase64Url -Bytes 24 }
+    }
+    $generated = [ordered]@{}
+    foreach ($key in $generators.Keys) {
+        if (-not $RotateSecrets -and $existingSecrets.Contains($key)) {
+            Write-Host "  [KEEP] Secret already set: $key"
+            continue
+        }
+        $val = & $generators[$key]
+        Put-WranglerSecretNoNewline -WranglerJs $wranglerJs -WorkingDir $GatewayDir -SecretName $key -SecretValue $val
+        $generated[$key] = $val
+        Write-Host "  [OK]   Secret uploaded: $key"
     }
 
     Write-Host "`n================================================================"
-    Write-Host 'DEPLOYMENT COMPLETE — SAVE THESE CREDENTIALS NOW (shown once):'
+    Write-Host 'DEPLOYMENT COMPLETE:'
     Write-Host "  MCP Endpoint URL  : ${workerUrl}/mcp"
-    Write-Host "  Admin UI URL      : ${workerUrl}/${secretPath}/admin"
-    Write-Host "  MCP_CLIENT_TOKEN  : $mcpToken"
-    Write-Host "  ADMIN_PASSWORD    : $adminPassword"
-    Write-Host "  ADMIN_SECRET_PATH : $secretPath"
-    Write-Host "  MASTER_KEY        : $masterKey"
+    if ($generated.Contains('ADMIN_SECRET_PATH')) {
+        Write-Host "  Admin UI URL      : ${workerUrl}/$($generated['ADMIN_SECRET_PATH'])/admin"
+    } else {
+        Write-Host "  Admin UI URL      : ${workerUrl}/<existing ADMIN_SECRET_PATH>/admin"
+    }
+    if ($generated.Count -eq 0) {
+        Write-Host '  All 5 secrets were preserved (pass -RotateSecrets to rotate).'
+    } else {
+        Write-Host '  NEWLY GENERATED SECRETS (save now — shown once):'
+        foreach ($key in $generated.Keys) {
+            Write-Host ("    {0,-18}: {1}" -f $key, $generated[$key])
+        }
+    }
     Write-Host '================================================================'
 } finally {
     Pop-Location

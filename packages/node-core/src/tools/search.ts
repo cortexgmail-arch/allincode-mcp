@@ -75,6 +75,12 @@ export async function searchCode(
   const mode = input.mode ?? "text";
   const maxResults = Math.min(Math.max(1, Math.trunc(input.max_results ?? 50)), 200);
   const targetDir = resolveJailedPath(workspaceRoot, input.project_dir ?? ".", { allowRoot: true });
+  const resolvedTarget = path.resolve(targetDir);
+  const resolvedRoot = path.resolve(workspaceRoot);
+  const isSearchingRoot =
+    process.platform === "win32"
+      ? resolvedTarget.toLowerCase() === resolvedRoot.toLowerCase()
+      : resolvedTarget === resolvedRoot;
 
   if (mode === "text") {
     const query = input.query ?? input.pattern ?? "";
@@ -90,12 +96,13 @@ export async function searchCode(
       "--glob",
       "!node_modules/**",
       "--glob",
-      "!tools/**",
-      "--glob",
       "!dist/**",
       "--glob",
       "!.wrangler/**"
     ];
+    if (isSearchingRoot) {
+      args.push("--glob", "!/tools/**");
+    }
     if (input.glob && input.glob.trim().length > 0) {
       args.push("--glob", input.glob.trim());
     }
@@ -103,7 +110,7 @@ export async function searchCode(
 
     let stdout = "";
     try {
-      const out = await execFileAsync(resolveRipgrepExecutable(), args, {
+      const out = await execFileAsync(resolveRipgrepExecutable(workspaceRoot), args, {
         cwd: workspaceRoot,
         timeout: 15_000,
         windowsHide: true,
@@ -174,7 +181,10 @@ export async function searchCode(
   if (input.glob && input.glob.trim().length > 0) {
     args.push("--globs", input.glob.trim());
   }
-  args.push("--globs", "!tools/**", targetDir);
+  if (isSearchingRoot) {
+    args.push("--globs", "!tools/**");
+  }
+  args.push(targetDir);
 
   let stdout = "";
   try {
@@ -222,6 +232,11 @@ export async function searchCode(
   let truncated = false;
   for (const item of parsedItems) {
     if (!item.file) continue;
+    // When searching root, filter out matches strictly inside root /tools/ without hiding nested src/tools/
+    const rel = normalizeMatchPath(workspaceRoot, item.file);
+    if (isSearchingRoot && (rel === "tools" || rel.startsWith("tools/"))) {
+      continue;
+    }
     if (matches.length >= maxResults) {
       truncated = true;
       break;
@@ -230,7 +245,7 @@ export async function searchCode(
     const startLine = (item.range?.start?.line ?? 0) + 1;
     const endLine = (item.range?.end?.line ?? item.range?.start?.line ?? 0) + 1;
     matches.push({
-      file: normalizeMatchPath(workspaceRoot, item.file),
+      file: rel,
       start_line: startLine,
       end_line: endLine,
       text: truncateSnippet(item.text ?? "")

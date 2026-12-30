@@ -3,7 +3,13 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ERROR_CODES, GatewayError } from "@allincode/shared";
-import { JobManager, verifyProject } from "../src/index.js";
+import {
+  JobManager,
+  MAX_JOB_LOG_BYTES,
+  buildJobArgsHashInput,
+  safeUtf8SliceLength,
+  verifyProject
+} from "../src/index.js";
 
 describe("JobManager (job_run, job_logs, job_stop)", () => {
   let tmpRoot = "";
@@ -104,6 +110,64 @@ describe("JobManager (job_run, job_logs, job_stop)", () => {
     expect(afterStop.status).toBe("stopped");
     expect(afterStop.eof).toBe(true);
   }, 15_000);
+
+  it("includes Docker runtime options in job_run idempotency hash and truncates 4 MB UTF-8 safely without split sequences", async () => {
+    // 1. Docker runtime fields distinguish idempotency hashes
+    const baseHashInput = buildJobArgsHashInput("pytest", ".", 120, {
+      command: "pytest",
+      request_id: "h1",
+      runtime: "docker",
+      image: "allincode-devnode:latest",
+      cpu_cores: 2,
+      memory_mb: 512,
+      network_mode: "none"
+    });
+    const nativeHashInput = buildJobArgsHashInput("pytest", ".", 120, {
+      command: "pytest",
+      request_id: "h1",
+      runtime: "native"
+    });
+    const otherImageHashInput = buildJobArgsHashInput("pytest", ".", 120, {
+      command: "pytest",
+      request_id: "h1",
+      runtime: "docker",
+      image: "python:3.12-slim",
+      cpu_cores: 2,
+      memory_mb: 512,
+      network_mode: "none"
+    });
+    expect(baseHashInput).not.toEqual(nativeHashInput);
+    expect(baseHashInput).not.toEqual(otherImageHashInput);
+
+    // 2. safeUtf8SliceLength never splits a trailing 4-byte emoji (😀 = F0 9F 98 80)
+    const emojiBuf = Buffer.from("abc😀", "utf8"); // 3 + 4 = 7 bytes
+    expect(safeUtf8SliceLength(emojiBuf.subarray(0, 5), true)).toBe(3);
+    expect(safeUtf8SliceLength(emojiBuf.subarray(0, 7), true)).toBe(7);
+
+    // 3. Real JobManager truncation at MAX_JOB_LOG_BYTES with multi-byte UTF-8 input
+    const nodeCmd = `node -e "process.stdout.write('é'.repeat(2300000))"`;
+    const res = await manager.runJob(tmpRoot, {
+      command: nodeCmd,
+      project_dir: ".",
+      wait_seconds: 10,
+      request_id: "job-utf8-4mb"
+    });
+    expect(res.status).toBe("completed");
+    expect(res.total_bytes).toBeLessThanOrEqual(MAX_JOB_LOG_BYTES);
+
+    const head = manager.readLogs({ job_id: res.job_id, offset: 0, limit_kb: 1 });
+    expect(head.truncated).toBe(true);
+    let offset = 0;
+    let fullLog = "";
+    for (let i = 0; i < 64; i++) {
+      const part = manager.readLogs({ job_id: res.job_id, offset, limit_kb: 128 });
+      fullLog += part.chunk;
+      offset = part.next_offset;
+      if (part.eof) break;
+    }
+    expect(fullLog).toContain("[...LOG TRUNCATED AT 4 MB...]");
+    expect(fullLog).not.toContain("\uFFFD");
+  }, 20_000);
 });
 
 describe("verify_project", () => {

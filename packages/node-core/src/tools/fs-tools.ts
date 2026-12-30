@@ -4,9 +4,11 @@ import path from "node:path";
 import { ERROR_CODES, GatewayError } from "@allincode/shared";
 import { resolveJailedPath, toWorkspaceRelativePosix } from "../security/workspace.js";
 
-const IGNORED_DIRS = new Set<string>([".git", "node_modules", "tools", "dist", ".wrangler"]);
+const IGNORED_DIRS = new Set<string>([".git", "node_modules", "dist", ".wrangler"]);
 const MAX_READ_FILE_BYTES = 5 * 1024 * 1024;
 const MAX_READ_LINES_CAP = 2000;
+const MAX_IDEMPOTENCY_ENTRIES = 500;
+const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 
 export interface TreeEntry {
   path: string;
@@ -24,6 +26,7 @@ export interface FsTreeResult {
 export interface FsReadResult {
   path: string;
   content: string;
+  eol: "crlf" | "lf";
   sha256: string;
   total_lines: number;
   start_line: number;
@@ -44,6 +47,40 @@ export interface FsEditResult {
 export interface IdempotencyEntry {
   argsSha256: string;
   result: FsEditResult;
+  createdAt?: number;
+}
+
+function pruneIdempotencyMap<T extends { createdAt?: number }>(
+  cache: Map<string, T>,
+  now: number = Date.now()
+): void {
+  for (const [k, v] of cache.entries()) {
+    if (v.createdAt !== undefined && now - v.createdAt > IDEMPOTENCY_TTL_MS) {
+      cache.delete(k);
+    }
+  }
+  while (cache.size >= MAX_IDEMPOTENCY_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
+
+function buildNormalizedLineMap(raw: string): { normalized: string; origOffsets: number[] } {
+  let normalized = "";
+  const origOffsets: number[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === "\r" && raw[i + 1] === "\n") {
+      origOffsets.push(i);
+      normalized += "\n";
+      i++;
+    } else {
+      origOffsets.push(i);
+      normalized += raw[i]!;
+    }
+  }
+  origOffsets.push(raw.length);
+  return { normalized, origOffsets };
 }
 
 export function sha256HexSync(data: string | Uint8Array): string {
@@ -103,7 +140,13 @@ export function listFsTree(
         truncated = true;
         return;
       }
-      if (dirent.isDirectory() && IGNORED_DIRS.has(dirent.name)) {
+      const resolvedDir = path.resolve(dir);
+      const resolvedRoot = path.resolve(workspaceRoot);
+      const isWorkspaceRootChild =
+        process.platform === "win32"
+          ? resolvedDir.toLowerCase() === resolvedRoot.toLowerCase()
+          : resolvedDir === resolvedRoot;
+      if (dirent.isDirectory() && (IGNORED_DIRS.has(dirent.name) || (isWorkspaceRootChild && dirent.name === "tools"))) {
         continue;
       }
 
@@ -173,6 +216,7 @@ export function readFileSafe(
   const rawBuffer = fs.readFileSync(fullPath);
   const sha256 = sha256HexSync(rawBuffer);
   const fullText = rawBuffer.toString("utf8");
+  const eol: "crlf" | "lf" = fullText.includes("\r\n") ? "crlf" : "lf";
   const lines = fullText.split(/\r?\n/);
   const totalLines = lines.length;
 
@@ -193,6 +237,7 @@ export function readFileSafe(
   return {
     path: toWorkspaceRelativePosix(workspaceRoot, fullPath),
     content: slice.join("\n"),
+    eol,
     sha256,
     total_lines: totalLines,
     start_line: startLine,
@@ -238,16 +283,20 @@ export function editFileSafe(
 
   const existingIdem = idempotencyCache.get(scopeKey);
   if (existingIdem) {
-    if (existingIdem.argsSha256 !== argsSha256) {
-      throw new GatewayError(
-        ERROR_CODES.IDEMPOTENCY_CONFLICT,
-        `request_id '${input.request_id}' was already used for fs_edit_safe with different arguments.`
-      );
+    if (existingIdem.createdAt !== undefined && Date.now() - existingIdem.createdAt > IDEMPOTENCY_TTL_MS) {
+      idempotencyCache.delete(scopeKey);
+    } else {
+      if (existingIdem.argsSha256 !== argsSha256) {
+        throw new GatewayError(
+          ERROR_CODES.IDEMPOTENCY_CONFLICT,
+          `request_id '${input.request_id}' was already used for fs_edit_safe with different arguments.`
+        );
+      }
+      return {
+        ...existingIdem.result,
+        replayed: true
+      };
     }
-    return {
-      ...existingIdem.result,
-      replayed: true
-    };
   }
 
   const fileExists = fs.existsSync(fullPath);
@@ -288,24 +337,32 @@ export function editFileSafe(
     }
 
     const currentText = previousBuffer.toString("utf8");
-    const firstIndex = currentText.indexOf(input.search);
-    if (firstIndex === -1) {
+    const fileUsesCrlf = currentText.includes("\r\n");
+    const { normalized, origOffsets } = buildNormalizedLineMap(currentText);
+    const normalizedSearch = input.search.replace(/\r\n/g, "\n");
+
+    const firstNorm = normalized.indexOf(normalizedSearch);
+    if (firstNorm === -1) {
       throw new GatewayError(
         ERROR_CODES.INVALID_PARAMS,
         `Search snippet was not found in '${relPath}'.`
       );
     }
-    const secondIndex = currentText.indexOf(input.search, firstIndex + 1);
-    if (secondIndex !== -1) {
+    const secondNorm = normalized.indexOf(normalizedSearch, firstNorm + 1);
+    if (secondNorm !== -1) {
       throw new GatewayError(
         ERROR_CODES.INVALID_PARAMS,
         `Search snippet appears multiple times in '${relPath}'; provide a unique snippet.`
       );
     }
-    nextContent =
-      currentText.slice(0, firstIndex) +
-      input.replace +
-      currentText.slice(firstIndex + input.search.length);
+
+    const startIdx = origOffsets[firstNorm]!;
+    const endIdx = origOffsets[firstNorm + normalizedSearch.length]!;
+    const preparedReplace = fileUsesCrlf
+      ? input.replace.replace(/\r\n/g, "\n").replace(/\n/g, "\r\n")
+      : input.replace;
+
+    nextContent = currentText.slice(0, startIdx) + preparedReplace + currentText.slice(endIdx);
   }
 
   const nextBuffer = Buffer.from(nextContent, "utf8");
@@ -343,6 +400,7 @@ export function editFileSafe(
     replayed: false
   };
 
-  idempotencyCache.set(scopeKey, { argsSha256, result });
+  pruneIdempotencyMap(idempotencyCache);
+  idempotencyCache.set(scopeKey, { argsSha256, result, createdAt: Date.now() });
   return result;
 }
