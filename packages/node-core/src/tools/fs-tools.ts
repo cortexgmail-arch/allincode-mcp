@@ -200,7 +200,7 @@ function assertNotSecretConfigFile(fullPath: string, displayPath: string): void 
   const base = path.basename(fullPath).toLowerCase();
   if (base.endsWith(".local.json")) {
     throw new GatewayError(
-      ERROR_CODES.INVALID_PARAMS,
+      ERROR_CODES.ACCESS_DENIED,
       `Access to local secret config '${displayPath}' (*.local.json) is blocked for security.`
     );
   }

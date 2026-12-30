@@ -409,7 +409,7 @@ describe("node-core tools", () => {
     // Direct fs_read and fs_edit_safe must also block *.local.json secret configs
     expectGatewayError(
       () => readFileSafe(tmpRoot, { path: "configs/tray.local.json" }),
-      ERROR_CODES.INVALID_PARAMS
+      ERROR_CODES.ACCESS_DENIED
     );
     expectGatewayError(
       () =>
@@ -423,7 +423,7 @@ describe("node-core tools", () => {
           },
           new Map()
         ),
-      ERROR_CODES.INVALID_PARAMS
+      ERROR_CODES.ACCESS_DENIED
     );
   }, 15_000);
 });

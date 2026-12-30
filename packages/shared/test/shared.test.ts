@@ -83,6 +83,7 @@ describe("resolveSessionToolPolicies", () => {
 describe("shared schemas & masking helpers", () => {
   it("exposes all standardized error codes", () => {
     expect(Object.keys(ERROR_CODES).sort()).toEqual([
+      "ACCESS_DENIED",
       "IDEMPOTENCY_CONFLICT",
       "INVALID_PARAMS",
       "KILL_SWITCH_ACTIVE",

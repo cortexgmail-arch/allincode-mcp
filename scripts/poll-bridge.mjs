@@ -19,6 +19,7 @@ const LEGACY_CLIENT_TOKEN = (process.env.MCP_CLIENT_TOKEN || "").trim();
 const BRIDGE_TOKEN = DEDICATED_BRIDGE_TOKEN || LEGACY_CLIENT_TOKEN;
 const LOCAL_PROXY_AUTH_TOKEN = (process.env.LOCAL_PROXY_AUTH_TOKEN || "").trim();
 const POLL_WORKERS = Number.parseInt(process.env.POLL_WORKERS || "6", 10) || 6;
+const MAX_IN_FLIGHT = Number.parseInt(process.env.POLL_MAX_IN_FLIGHT || "24", 10) || 24;
 const WAIT_MS = Number.parseInt(process.env.POLL_WAIT_MS || "5000", 10) || 5000;
 const LOCAL_TIMEOUT_MS = Number.parseInt(process.env.POLL_LOCAL_TIMEOUT_MS || "25000", 10) || 25000;
 const REPLY_TIMEOUT_MS = 15_000;
@@ -318,6 +319,40 @@ async function dispatchAndReply(job) {
   await submitReplyWithRetry(job.req_id, result);
 }
 
+let inFlightCount = 0;
+const inFlightSlotWaiters = [];
+
+function waitForInFlightSlot() {
+  if (inFlightCount < MAX_IN_FLIGHT) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    inFlightSlotWaiters.push(resolve);
+  });
+}
+
+/**
+ * Decouples local execution from poll loops so slow calls (e.g. `verify_project`
+ * or `job_run`) never cause head-of-line blocking for fast concurrent calls
+ * (`fs_tree`, `node_status`, `search_code`, `list_projects`).
+ */
+function scheduleDispatch(job) {
+  inFlightCount++;
+  dispatchAndReply(job)
+    .catch((err) => {
+      console.error(
+        `[allincode-poll-bridge] unexpected dispatch error for ${job?.req_id}: ${formatError(err)}`
+      );
+    })
+    .finally(() => {
+      inFlightCount = Math.max(0, inFlightCount - 1);
+      if (inFlightSlotWaiters.length > 0 && inFlightCount < MAX_IN_FLIGHT) {
+        const wake = inFlightSlotWaiters.shift();
+        if (wake) wake();
+      }
+    });
+}
+
 async function announceChannelNow(channel) {
   // Send a short long-poll so GatewayStateDO immediately auto-seeds & probes the newly ready channel
   try {
@@ -331,7 +366,7 @@ async function announceChannelNow(channel) {
       body: JSON.stringify({ channels: [channel], wait_ms: 5_000 })
     });
     if (res.status === 200) {
-      await dispatchAndReply(await res.json());
+      scheduleDispatch(await res.json());
     }
   } catch {
     // Main poll loops will also pick it up
@@ -343,7 +378,7 @@ function ensurePollersStarted() {
   if (pollersStarted) return;
   pollersStarted = true;
   console.log(
-    `[allincode-poll-bridge] starting ${POLL_WORKERS} HTTPS-443 pollers -> ${GATEWAY_BASE}`
+    `[allincode-poll-bridge] starting ${POLL_WORKERS} HTTPS-443 pollers (max ${MAX_IN_FLIGHT} concurrent jobs) -> ${GATEWAY_BASE}`
   );
   for (let i = 1; i <= POLL_WORKERS; i++) {
     // Stagger pollers so proxy/VPN idle timeouts never stall all pollers in lockstep
@@ -388,6 +423,7 @@ async function pollLoop(workerId) {
       await new Promise((r) => setTimeout(r, 1000));
       continue;
     }
+    await waitForInFlightSlot();
     try {
       const res = await fetch(`${GATEWAY_BASE}/node-poll/next`, {
         method: "POST",
@@ -412,7 +448,8 @@ async function pollLoop(workerId) {
       }
 
       backoffMs = 250;
-      await dispatchAndReply(await res.json());
+      // Fire-and-forget bounded by MAX_IN_FLIGHT so this poller immediately drains the next queued RPC
+      scheduleDispatch(await res.json());
     } catch (err) {
       console.error(`[poller-${workerId}] loop error: ${formatError(err)}`);
       await new Promise((r) => setTimeout(r, backoffMs));

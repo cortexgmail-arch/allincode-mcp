@@ -6,7 +6,7 @@ describe("node-core stub package", () => {
     const result = verifySharedContractSanity();
     expect(result.version).toBe(NODE_CORE_VERSION);
     expect(result.defaultPolicyCount).toBe(9);
-    expect(result.errorCodeCount).toBe(10);
+    expect(result.errorCodeCount).toBe(11);
     expect(result.sampleSessionValid).toBe(true);
   });
 });
