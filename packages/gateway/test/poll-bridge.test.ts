@@ -141,4 +141,27 @@ describe("OutboundPollBroker & dedicated NODE_BRIDGE_TOKEN", () => {
       harness.close();
     }
   });
+
+  it("drains queued channels in fair round-robin order so a burst on local-node never starves local-cbm or local-serena", async () => {
+    const broker = new OutboundPollBroker();
+    const pending: Array<Promise<Response>> = [];
+    // Queue 5 bursts on local-node, plus 1 on local-cbm and 1 on local-serena
+    for (let i = 0; i < 5; i++) {
+      pending.push(broker.dispatch("poll://local-node", {}, `{"i":${i}}`, 5_000));
+    }
+    pending.push(broker.dispatch("poll://local-cbm", {}, '{"tool":"list_projects"}', 5_000));
+    pending.push(broker.dispatch("poll://local-serena", {}, '{"tool":"search_for_pattern"}', 5_000));
+
+    const channels = ["local-node", "local-cbm", "local-serena"];
+    const firstThree: string[] = [];
+    for (let i = 0; i < 7; i++) {
+      const next = await broker.waitForNext(channels, 1_000);
+      expect(next).not.toBeNull();
+      if (i < 3) firstThree.push(next!.channel);
+      broker.submitReply(next!.req_id, 200, { "content-type": "application/json" }, "{}");
+    }
+    // All 3 channels must be served within the first 3 polls (no starvation)
+    expect(firstThree).toEqual(["local-node", "local-cbm", "local-serena"]);
+    await Promise.all(pending);
+  });
 });

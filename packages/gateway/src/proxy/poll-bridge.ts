@@ -43,6 +43,7 @@ export class OutboundPollBroker {
   private readonly pendingByReqId = new Map<string, PendingRpc>();
   private readonly queuedByChannel = new Map<string, PendingRpc[]>();
   private readonly waiters: PollerWaiter[] = [];
+  private rrCursor = 0;
 
   public dispatch(
     endpointUrl: string,
@@ -126,13 +127,18 @@ export class OutboundPollBroker {
       return Promise.resolve(null);
     }
 
-    // Return immediately if any requested channel already has a queued request
-    for (const ch of normalized) {
+    // Return immediately using fair round-robin across channels so a burst on one
+    // channel (e.g. local-node) never starves sibling channels (local-cbm, local-serena).
+    const start = this.rrCursor % normalized.length;
+    for (let offset = 0; offset < normalized.length; offset++) {
+      const idx = (start + offset) % normalized.length;
+      const ch = normalized[idx]!;
       const q = this.queuedByChannel.get(ch);
       if (q && q.length > 0) {
         const next = q.shift()!;
         if (q.length === 0) this.queuedByChannel.delete(ch);
         next.dispatched = true;
+        this.rrCursor = (idx + 1) % normalized.length;
         return Promise.resolve(next.payload);
       }
     }
