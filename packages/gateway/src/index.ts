@@ -1,8 +1,8 @@
-import { ERROR_CODES, JSON_RPC_ERROR_CODES, jsonRpcError } from "@allincode/shared";
 import { parseAdminRoute } from "./admin/auth.js";
 import { GatewayStateDO } from "./do/gateway-state-do.js";
 import { isMcpPath } from "./mcp/handler.js";
-import { jsonResponse, verifyMcpClientAuth, withSecurityHeaders } from "./security/auth.js";
+import { jsonResponse, verifyBearerToken, withSecurityHeaders } from "./security/auth.js";
+import { isOAuthRoute } from "./security/oauth.js";
 import { GATEWAY_SERVICE_NAME, GLOBAL_DO_NAME, type Env } from "./types.js";
 
 export { GatewayStateDO };
@@ -16,35 +16,35 @@ export default {
       return jsonResponse({ ok: true, service: GATEWAY_SERVICE_NAME }, { status: 200 });
     }
 
-    // 2. Admin UI & API under /<ADMIN_SECRET_PATH>/ (auth handled inside DO)
+    // 2. OAuth 2.1 Discovery, Authorization & Token endpoints (MCP 2025-11-25)
+    if (isOAuthRoute(url.pathname)) {
+      const stub = env.GATEWAY_STATE.get(env.GATEWAY_STATE.idFromName(GLOBAL_DO_NAME));
+      return stub.fetch(request);
+    }
+
+    // 3. Admin UI & API under /<ADMIN_SECRET_PATH>/ (auth handled inside DO)
     if (parseAdminRoute(url.pathname, env.ADMIN_SECRET_PATH)) {
       const stub = env.GATEWAY_STATE.get(env.GATEWAY_STATE.idFromName(GLOBAL_DO_NAME));
       return stub.fetch(request);
     }
 
-    // 3. Authenticated MCP Streamable HTTP endpoint (+ secret path alias when configured)
+    // 4. Authenticated MCP Streamable HTTP endpoint (+ secret path alias when configured)
     if (isMcpPath(url.pathname, env.ADMIN_SECRET_PATH)) {
-      const authorized = await verifyMcpClientAuth(request, env.MCP_CLIENT_TOKEN);
-      if (!authorized) {
-        if (request.body && !request.bodyUsed) {
-          await request.arrayBuffer().catch(() => {});
-        }
-        return jsonResponse(
-          jsonRpcError(
-            null,
-            JSON_RPC_ERROR_CODES.UNAUTHORIZED,
-            `${ERROR_CODES.UNAUTHORIZED}: Missing or invalid bearer token.`,
-            { code: ERROR_CODES.UNAUTHORIZED }
-          ),
-          {
-            status: 401,
-            headers: { "WWW-Authenticate": "Bearer" }
-          }
-        );
+      const staticBearerOk = await verifyBearerToken(
+        request.headers.get("Authorization"),
+        env.MCP_CLIENT_TOKEN
+      );
+
+      const headers = new Headers(request.headers);
+      headers.delete("X-AllInCode-Verify-Auth");
+      if (!staticBearerOk) {
+        // Delegate OAuth 2.1 access token & optional ?token= verification to DO
+        headers.set("X-AllInCode-Verify-Auth", "1");
       }
+      const forwarded = new Request(request, { headers });
 
       const stub = env.GATEWAY_STATE.get(env.GATEWAY_STATE.idFromName(GLOBAL_DO_NAME));
-      const doResponse = await stub.fetch(request);
+      const doResponse = await stub.fetch(forwarded);
       return withSecurityHeaders(doResponse);
     }
 

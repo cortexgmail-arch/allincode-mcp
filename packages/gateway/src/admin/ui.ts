@@ -252,6 +252,28 @@ th{color:var(--muted);font-weight:600;background:rgba(10,16,32,.4)}
           </div>
 
           <div class="card">
+            <h3>OAuth 2.1 (Gemini / Web MCP Clients)</h3>
+            <div class="grid" style="gap:8px;margin-bottom:12px">
+              <div class="row-gap"><span class="muted">Status:</span><span id="sOAuthStatus" class="badge">Not configured</span></div>
+              <div class="row-gap"><span class="muted">Client ID:</span><code id="sOAuthClientId" style="font-size:12px">—</code></div>
+              <div class="row-gap"><span class="muted">Client Secret:</span><code id="sOAuthSecretHint" style="font-size:12px">—</code></div>
+              <div class="row-gap"><span class="muted">Token Epoch:</span><span id="sOAuthEpoch" class="badge">1</span></div>
+              <label class="switch" style="margin-top:4px">
+                <input id="sAllowQueryToken" type="checkbox"> Allow URL <code>?token=</code> auth
+              </label>
+            </div>
+            <div id="oauthNewBox" class="hidden" style="background:rgba(59,130,246,.12);border:1px solid rgba(59,130,246,.4);border-radius:8px;padding:10px;margin-bottom:10px;font-size:12px;word-break:break-all">
+              <div style="font-weight:700;margin-bottom:4px">New OAuth Credentials (shown once — save now):</div>
+              <div>Client ID: <code id="sOAuthNewId"></code></div>
+              <div>Client Secret: <code id="sOAuthNewSecret"></code></div>
+            </div>
+            <div class="row-gap">
+              <button id="rotateOAuthBtn" class="btn-primary btn-sm" type="button">Generate / Rotate OAuth</button>
+              <button id="revokeOAuthBtn" class="btn-danger btn-sm" type="button">Revoke All Tokens</button>
+            </div>
+          </div>
+
+          <div class="card">
             <h3>Runtime &amp; Resource Limits</h3>
             <form id="settingsForm" class="grid">
               <div class="grid grid-4">
@@ -650,6 +672,14 @@ th{color:var(--muted);font-weight:600;background:rgba(10,16,32,.4)}
     $("sMaxRam").value = s.max_ram_gb;
     $("sMaxDisk").value = s.max_disk_gb;
     $("sRamMargin").value = s.ram_safety_margin_pct;
+    if (data.oauth) {
+      const o = data.oauth;
+      $("sOAuthStatus").textContent = o.configured ? "Configured" : "Not configured";
+      $("sOAuthClientId").textContent = o.client_id || "—";
+      $("sOAuthSecretHint").textContent = o.client_secret_hint || "—";
+      $("sOAuthEpoch").textContent = String(o.token_epoch || 1);
+      $("sAllowQueryToken").checked = o.allow_query_token !== false;
+    }
   }
 
   $("sKillSwitch").addEventListener("change", async () => {
@@ -693,6 +723,35 @@ th{color:var(--muted);font-weight:600;background:rgba(10,16,32,.4)}
       const res = await api("/security/reencrypt", { method: "POST", body: {} });
       toast("Re-encrypted " + res.rotated_count + "/" + res.total_connectors + " connectors (v" + res.active_key_version + ").", res.ok ? "ok" : "err");
       await Promise.all([loadConnectors(), loadSettings()]);
+    } catch (err) { toast(err.message, "err"); }
+  });
+
+  $("sAllowQueryToken").addEventListener("change", async () => {
+    try {
+      const res = await api("/settings", { method: "PATCH", body: { allow_query_token: $("sAllowQueryToken").checked } });
+      if (res.oauth) $("sAllowQueryToken").checked = res.oauth.allow_query_token !== false;
+      toast($("sAllowQueryToken").checked ? "URL ?token= auth enabled." : "URL ?token= auth disabled (OAuth / Bearer header only).", "ok");
+    } catch (err) { toast(err.message, "err"); }
+  });
+
+  $("rotateOAuthBtn").addEventListener("click", async () => {
+    if (!window.confirm("Generate new OAuth 2.1 Client ID & Client Secret? Existing OAuth tokens will be revoked.")) return;
+    try {
+      const res = await api("/oauth/rotate", { method: "POST", body: {} });
+      $("sOAuthNewId").textContent = res.oauth.client_id;
+      $("sOAuthNewSecret").textContent = res.oauth.client_secret;
+      $("oauthNewBox").classList.remove("hidden");
+      toast("OAuth 2.1 credentials generated. Copy them now!", "ok");
+      await loadSettings();
+    } catch (err) { toast(err.message, "err"); }
+  });
+
+  $("revokeOAuthBtn").addEventListener("click", async () => {
+    if (!window.confirm("Revoke all active OAuth 2.1 access & refresh tokens immediately?")) return;
+    try {
+      const res = await api("/oauth/revoke-all", { method: "POST", body: {} });
+      toast("All OAuth tokens revoked (epoch " + res.token_epoch + ").", "ok");
+      await loadSettings();
     } catch (err) { toast(err.message, "err"); }
   });
 

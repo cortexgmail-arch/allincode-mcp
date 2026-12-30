@@ -1,4 +1,4 @@
-import type { McpTool } from "@allincode/shared";
+import { ERROR_CODES, JSON_RPC_ERROR_CODES, jsonRpcError, type McpTool } from "@allincode/shared";
 import { handleAdminApiRequest } from "../admin/api.js";
 import {
   adminHtmlResponse,
@@ -19,7 +19,15 @@ import {
   CircuitBreakerRegistry,
   type DecryptedHeadersCacheEntry
 } from "../proxy/upstream.js";
-import { jsonResponse } from "../security/auth.js";
+import { jsonResponse, verifyTokenSecret } from "../security/auth.js";
+import {
+  buildWwwAuthenticateHeader,
+  handleOAuthRequest,
+  isOAuthRoute,
+  isQueryTokenAllowed,
+  verifyOAuthAccessToken,
+  type OAuthAuthCodeRecord
+} from "../security/oauth.js";
 import type { Env } from "../types.js";
 import type { SqlStorageLike } from "./sql.js";
 import { GatewayStore } from "./store.js";
@@ -34,6 +42,7 @@ export class GatewayStateDO implements DurableObject {
   private readonly sessions = new Map<string, McpSessionRecord>();
   private readonly headersCache = new Map<string, DecryptedHeadersCacheEntry>();
   private readonly rateLimits = new Map<string, LoginRateLimitEntry>();
+  private readonly oauthCodes = new Map<string, OAuthAuthCodeRecord>();
   private readonly circuitBreakers: CircuitBreakerRegistry;
   private readonly jobOwners = new Map<string, string>();
   private cachedTools: readonly McpTool[] | null = null;
@@ -94,6 +103,11 @@ export class GatewayStateDO implements DurableObject {
   public async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
 
+    // 0. OAuth 2.1 Discovery, Authorization & Token endpoints (MCP 2025-11-25)
+    if (isOAuthRoute(url.pathname)) {
+      return handleOAuthRequest(request, this.env, this.store, this.oauthCodes);
+    }
+
     // 1. Admin UI & REST API (strictly scoped under /<ADMIN_SECRET_PATH>/)
     const adminRoute = parseAdminRoute(url.pathname, this.env.ADMIN_SECRET_PATH);
     if (adminRoute) {
@@ -115,6 +129,40 @@ export class GatewayStateDO implements DurableObject {
 
     // 2. MCP Streamable HTTP endpoint
     if (isMcpPath(url.pathname, this.env.ADMIN_SECRET_PATH)) {
+      if (request.headers.get("X-AllInCode-Verify-Auth") === "1") {
+        const oauthOk = await verifyOAuthAccessToken(
+          request.headers.get("Authorization"),
+          this.env,
+          this.store
+        );
+        let queryOk = false;
+        if (!oauthOk && isQueryTokenAllowed(this.store)) {
+          const queryToken = url.searchParams.get("token");
+          if (queryToken) {
+            queryOk = await verifyTokenSecret(queryToken, this.env.MCP_CLIENT_TOKEN);
+          }
+        }
+        if (!oauthOk && !queryOk) {
+          if (request.body && !request.bodyUsed) {
+            await request.arrayBuffer().catch(() => {});
+          }
+          return jsonResponse(
+            jsonRpcError(
+              null,
+              JSON_RPC_ERROR_CODES.UNAUTHORIZED,
+              `${ERROR_CODES.UNAUTHORIZED}: Missing or invalid bearer token.`,
+              { code: ERROR_CODES.UNAUTHORIZED }
+            ),
+            {
+              status: 401,
+              headers: {
+                "WWW-Authenticate": buildWwwAuthenticateHeader(url.origin)
+              }
+            }
+          );
+        }
+      }
+
       const waitUntilFn =
         typeof this.ctx.waitUntil === "function"
           ? (p: Promise<unknown>) => this.ctx.waitUntil(p)

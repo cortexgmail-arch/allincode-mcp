@@ -26,6 +26,12 @@ import {
   type DecryptedHeadersCacheEntry
 } from "../proxy/upstream.js";
 import { validateEndpointUrl } from "../security/auth.js";
+import {
+  getOAuthStatus,
+  revokeAllOAuthTokens,
+  rotateOAuthCredentials,
+  setQueryTokenAllowed
+} from "../security/oauth.js";
 import type { Env } from "../types.js";
 import {
   adminJsonResponse,
@@ -96,7 +102,8 @@ const PatchSettingsBodySchema = z
     max_cpu: z.number().int().min(1).max(256).optional(),
     max_ram_gb: z.number().positive().max(2048).optional(),
     max_disk_gb: z.number().positive().max(10000).optional(),
-    ram_safety_margin_pct: z.number().min(0).max(50).optional()
+    ram_safety_margin_pct: z.number().min(0).max(50).optional(),
+    allow_query_token: z.boolean().optional()
   })
   .strict();
 
@@ -559,6 +566,7 @@ export async function handleAdminApiRequest(
   if (apiPath === "/settings" && method === "GET") {
     return adminJsonResponse({
       settings: ctx.store.getSettingsSnapshot(),
+      oauth: getOAuthStatus(ctx.store),
       cf_access_enabled: ctx.env.CF_ACCESS_ENABLED === "true",
       allow_loopback_dev: allowLoopbackDev,
       has_previous_master_key: Boolean(ctx.env.PREVIOUS_MASTER_KEY?.trim())
@@ -577,6 +585,9 @@ export async function handleAdminApiRequest(
         { status: 400 }
       );
     }
+    if (parsed.data.allow_query_token !== undefined) {
+      setQueryTokenAllowed(ctx.store, parsed.data.allow_query_token);
+    }
     const settings = ctx.store.updateSettings({
       ...(parsed.data.kill_switch !== undefined ? { kill_switch: parsed.data.kill_switch } : {}),
       ...(parsed.data.default_runtime !== undefined
@@ -590,7 +601,49 @@ export async function handleAdminApiRequest(
         : {})
     });
     ctx.invalidateCaches();
-    return adminJsonResponse({ settings });
+    return adminJsonResponse({ settings, oauth: getOAuthStatus(ctx.store) });
+  }
+
+  // ---- OAuth 2.1 Credentials (Client ID & Secret) ----
+  if (apiPath === "/oauth/rotate" && method === "POST") {
+    if (request.body && !request.bodyUsed) {
+      await request.arrayBuffer().catch(() => {});
+    }
+    const rotated = await rotateOAuthCredentials(ctx.store);
+    ctx.store.appendAuditLog({
+      connector: "admin",
+      tool: "oauth_credentials_rotated",
+      request_id: null,
+      duration_ms: 0,
+      status: "ok",
+      bytes_in: 0,
+      bytes_out: 0
+    });
+    return adminJsonResponse({
+      ok: true,
+      oauth: rotated
+    });
+  }
+
+  if (apiPath === "/oauth/revoke-all" && method === "POST") {
+    if (request.body && !request.bodyUsed) {
+      await request.arrayBuffer().catch(() => {});
+    }
+    const tokenEpoch = revokeAllOAuthTokens(ctx.store);
+    ctx.store.appendAuditLog({
+      connector: "admin",
+      tool: "oauth_tokens_revoked",
+      request_id: null,
+      duration_ms: 0,
+      status: "ok",
+      bytes_in: 0,
+      bytes_out: 0
+    });
+    return adminJsonResponse({
+      ok: true,
+      token_epoch: tokenEpoch,
+      oauth: getOAuthStatus(ctx.store)
+    });
   }
 
   // ---- Zero-Downtime MASTER_KEY Re-Encryption ----
