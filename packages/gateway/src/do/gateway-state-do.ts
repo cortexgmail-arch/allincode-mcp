@@ -7,6 +7,7 @@ import {
   type LoginRateLimitEntry
 } from "../admin/auth.js";
 import { renderAdminUi } from "../admin/ui.js";
+import { encryptEnvelope } from "../crypto/vault.js";
 import {
   buildMergedToolsIndex,
   builtinToolsSnapshot,
@@ -18,6 +19,8 @@ import {
 import { OutboundPollBroker } from "../proxy/poll-bridge.js";
 import {
   CircuitBreakerRegistry,
+  parseCachedCatalog,
+  probeConnector,
   setActivePollBroker,
   type DecryptedHeadersCacheEntry
 } from "../proxy/upstream.js";
@@ -48,6 +51,8 @@ export class GatewayStateDO implements DurableObject {
   private readonly circuitBreakers: CircuitBreakerRegistry;
   private readonly pollBroker = new OutboundPollBroker();
   private readonly jobOwners = new Map<string, string>();
+  private readonly autoProbingConnectors = new Set<string>();
+  private readonly autoProbeLastAttempt = new Map<string, number>();
   private cachedTools: readonly McpTool[] | null = null;
   private mergedToolsCache: MergedToolsIndex | null = null;
   private readonly env: Env;
@@ -106,6 +111,117 @@ export class GatewayStateDO implements DurableObject {
     this.headersCache.clear();
   }
 
+  private async ensureDefaultPollConnectors(channels: string[]): Promise<void> {
+    if (this.store.getSetting("auto_seeded_poll_connectors") === "1") {
+      return;
+    }
+    const masterKey = this.env.MASTER_KEY?.trim();
+    if (!masterKey) {
+      return;
+    }
+    const canonicalDefaults = [
+      { channel: "local-node", name: "Local Node (FS, Search, Jobs)" },
+      { channel: "local-cbm", name: "Local CBM (Code Graph)" },
+      { channel: "local-serena", name: "Local Serena (LSP)" }
+    ];
+    const matching = canonicalDefaults.filter((d) => channels.includes(d.channel));
+    if (matching.length === 0) {
+      return;
+    }
+    const existingTunnelNodes = this.store
+      .listConnectors()
+      .filter((c) => c.type === "tunnel_node");
+    if (existingTunnelNodes.length > 0) {
+      this.store.setSetting("auto_seeded_poll_connectors", "1");
+      return;
+    }
+
+    const keyVersion = this.store.getActiveKeyVersion();
+    const emptyAuthEnvelope = await encryptEnvelope(
+      JSON.stringify({ headers: {} }),
+      masterKey,
+      keyVersion
+    );
+    for (const item of matching) {
+      this.store.createConnector({
+        id: item.channel,
+        name: item.name,
+        prefix: "",
+        type: "tunnel_node",
+        endpoint_url: `poll://${item.channel}`,
+        encrypted_auth_json: emptyAuthEnvelope,
+        token_hint: "poll-bridge",
+        key_version: keyVersion,
+        enabled: true,
+        read_only: false,
+        read_only_overrides: {}
+      });
+    }
+    this.store.setSetting("auto_seeded_poll_connectors", "1");
+    this.invalidateToolsCache();
+  }
+
+  private triggerAutoProbeEmptyPollConnectors(channels: string[]): void {
+    if (channels.length === 0) {
+      return;
+    }
+    const channelSet = new Set(channels);
+    const now = this.store.now();
+    const allowLoopbackDev = this.env.ALLOW_LOOPBACK_DEV === "true";
+
+    const candidates = this.store.listConnectors().filter((c) => {
+      if (!c.enabled || c.type !== "tunnel_node") return false;
+      if (!c.endpoint_url.startsWith("poll://")) return false;
+      const ch = c.endpoint_url.slice("poll://".length).replace(/\/+$/, "");
+      if (!channelSet.has(ch)) return false;
+      const cached = parseCachedCatalog(c.cached_tools_json);
+      if (cached.tools.length > 0) return false;
+      if (this.autoProbingConnectors.has(c.id)) return false;
+      const lastTry = this.autoProbeLastAttempt.get(c.id) ?? 0;
+      return now - lastTry >= 30_000;
+    });
+
+    if (candidates.length === 0) {
+      return;
+    }
+
+    for (const connector of candidates) {
+      this.autoProbingConnectors.add(connector.id);
+      this.autoProbeLastAttempt.set(connector.id, now);
+    }
+
+    const runProbes = (async () => {
+      // Wait briefly so the current /node-poll/next call is parked in pollBroker.waitForNext
+      await new Promise((r) => setTimeout(r, 150));
+      setActivePollBroker(this.pollBroker);
+      for (const connector of candidates) {
+        try {
+          const probeRes = await probeConnector(connector, {}, allowLoopbackDev);
+          if (probeRes.ok && probeRes.catalog && probeRes.catalog.tools.length > 0) {
+            this.store.updateConnector(connector.id, {
+              cached_tools_json: JSON.stringify(probeRes.catalog),
+              last_seen_at: this.store.now(),
+              last_error: null
+            });
+            this.invalidateToolsCache();
+          } else if (!probeRes.ok && probeRes.error_detail) {
+            this.store.updateConnector(connector.id, {
+              last_error: `${probeRes.error_category ?? "ERROR"}: ${probeRes.error_detail}`
+            });
+          }
+        } catch {
+          // Non-fatal; will retry on next poll window after cooldown
+        } finally {
+          this.autoProbingConnectors.delete(connector.id);
+        }
+      }
+    })();
+
+    if (typeof this.ctx.waitUntil === "function") {
+      this.ctx.waitUntil(runProbes);
+    }
+  }
+
   public async fetch(request: Request): Promise<Response> {
     setActivePollBroker(this.pollBroker);
     const url = new URL(request.url);
@@ -127,7 +243,12 @@ export class GatewayStateDO implements DurableObject {
       const channels = Array.isArray(body.channels)
         ? body.channels.filter((c): c is string => typeof c === "string")
         : [];
-      const job = await this.pollBroker.waitForNext(channels, body.wait_ms ?? 20_000);
+      const waitMs = body.wait_ms ?? 20_000;
+      await this.ensureDefaultPollConnectors(channels);
+      if (waitMs >= 5_000) {
+        this.triggerAutoProbeEmptyPollConnectors(channels);
+      }
+      const job = await this.pollBroker.waitForNext(channels, waitMs);
       if (!job) {
         return new Response(null, { status: 204 });
       }
