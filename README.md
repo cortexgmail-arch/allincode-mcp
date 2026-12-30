@@ -48,17 +48,25 @@ Local / VPS Node (127.0.0.1:8788, never 0.0.0.0)
 
 ---
 
-## Quick Start (4 Steps)
+## Quick Start
 
-### 1. Clone (or Download Release)
-Clone the repository (or download and extract the Source Code zip/tar.gz from [Releases](https://github.com/cortexgmail-arch/allincode-mcp/releases)):
-```bash
-git clone https://github.com/cortexgmail-arch/allincode-mcp.git
-cd allincode-mcp
-```
+### Fastest Way (One-Click Setup)
+1. **Clone** (or download & extract the Source Code zip from [Releases](https://github.com/cortexgmail-arch/allincode-mcp/releases)):
+   ```bash
+   git clone https://github.com/cortexgmail-arch/allincode-mcp.git
+   cd allincode-mcp
+   ```
+2. **Run the one-click launcher:**
+   - **Windows:** Double-click **`Start-AllInCode.bat`** in the repository root folder. It runs the full setup in one window: installs tools, builds `AllInCodeTray.exe` right in the repo root, deploys your Cloudflare Worker (browser OAuth), lets you set your own **Admin Password**, auto-fills `configs/tray.local.json`, and offers to launch **`AllInCodeTray.exe`** immediately.
+   - **Linux / macOS:** Run `./start.sh`.
+3. **Connect your AI Client:** Right-click the blue **AI** tray icon → **Open Admin UI**, sign in with the **Admin Password** you just created, and copy your **MCP Endpoint URL** and **OAuth Client ID / Client Secret** (or `MCP_CLIENT_TOKEN`) into Gemini, Claude, or your MCP client.
 
-### 2. One-Command Local Install
-Installs npm dependencies, builds in dependency order (`shared → node-core → gateway`), downloads & SHA-256 verifies all companion binaries (`cloudflared`, `mcp-proxy`, `codebase-memory-mcp`, `ast-grep`, `rg`, `uv`), generates a random `LOCAL_PROXY_AUTH_TOKEN` for `configs/mcp-proxy.local.json`, and installs Serena LSP by default. On Windows, this step also compiles the native System Tray supervisor right into the **repository root** (`AllInCodeTray.exe`) plus a Desktop shortcut (`AllInCode MCP Tray.lnk` — gitignored, not pre-bundled in Git):
+---
+
+### Manual Step-by-Step (Power Users)
+
+#### 1. Local Install
+Installs npm dependencies, builds in dependency order (`shared → node-core → gateway`), downloads & SHA-256 verifies all companion binaries (`cloudflared`, `mcp-proxy`, `codebase-memory-mcp`, `ast-grep`, `rg`, `uv`), generates a random `LOCAL_PROXY_AUTH_TOKEN` for `configs/mcp-proxy.local.json`, and installs Serena LSP by default. On Windows, this step also compiles `AllInCodeTray.exe` right into the **repository root** plus a Desktop shortcut (`AllInCode MCP Tray.lnk` — gitignored):
 
 **Windows (PowerShell 5.1):**
 ```powershell
@@ -72,7 +80,7 @@ Installs npm dependencies, builds in dependency order (`shared → node-core →
 # Optional: ./scripts/install.sh --skip-serena
 ```
 
-### 3. One-Command Cloudflare Deploy (Set Your Admin Password & Auto-Configure)
+#### 2. Cloudflare Deploy (Set Your Admin Password & Auto-Configure)
 Supports `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` (env or masked prompt) **or** browser OAuth (`npx wrangler login`). During first-time setup, you **choose and confirm your own `ADMIN_PASSWORD`** (or press Enter to auto-generate one). All other secrets (`MASTER_KEY`, `MCP_CLIENT_TOKEN`, `NODE_BRIDGE_TOKEN`, `ADMIN_SECRET_PATH`) are generated and uploaded automatically (preserving existing secrets on re-deploy unless `-RotateSecrets` / `--rotate-secrets` is passed), `GatewayStateDO` SQLite is provisioned (zero KV), and **`configs/tray.local.json`** (gitignored) is populated automatically:
 
 **Windows (PowerShell 5.1):**
@@ -84,8 +92,8 @@ Supports `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` (env or masked prompt)
 ./scripts/deploy-cloudflare.sh
 ```
 
-### 4. Launch Local Node, Log In to Admin UI & Connect Your AI Client
-- **Windows:** Double-click **`AllInCodeTray.exe`** right in the repository root folder (or `AllInCode MCP Tray` on your Desktop — `deploy-cloudflare.ps1` also offers to launch it for you immediately). It starts `mcp-proxy`, Serena, and the HTTPS-443 poll bridge silently in the background. Right-click the blue tray icon → **Open Admin UI**, sign in with the **Admin Password** you set in Step 3, and copy your **MCP Endpoint URL** and **OAuth Client ID / Client Secret** (or `MCP_CLIENT_TOKEN`) into your AI client (Gemini, Claude, etc.).
+#### 3. Launch Local Node, Log In to Admin UI & Connect Your AI Client
+- **Windows:** Double-click **`AllInCodeTray.exe`** in the repository root folder (or `AllInCode MCP Tray` on your Desktop). Right-click the blue tray icon → **Open Admin UI**, sign in with your **Admin Password**, and copy your **MCP Endpoint URL** and **OAuth Client ID / Client Secret** (or `MCP_CLIENT_TOKEN`) into your AI client.
 - **Linux / macOS:** Open the printed **Admin UI URL**, sign in with your chosen **Admin Password**, and start your local node (`mcp-proxy` + `scripts/poll-bridge.mjs` or Cloudflare Tunnel).
 
 See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for Cloudflare Tunnel setup, Zero Trust Service Tokens, key rotation, and Windows/Linux autostart.

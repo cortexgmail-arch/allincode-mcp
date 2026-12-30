@@ -1,0 +1,90 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    One-click Windows setup & launcher called by Start-AllInCode.bat.
+    Runs install.ps1 (if needed) and deploy-cloudflare.ps1 (if not yet deployed)
+    inside a single terminal window, then launches AllInCodeTray.exe.
+#>
+
+[CmdletBinding()]
+param(
+    [switch]$SkipSerena,
+    [switch]$ForceSetup,
+    [switch]$DryRun
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$TrayExe = Join-Path $RepoRoot 'AllInCodeTray.exe'
+$ProxyExe = Join-Path $RepoRoot 'tools\bin\mcp-proxy.exe'
+$ProxyCfg = Join-Path $RepoRoot 'configs\mcp-proxy.local.json'
+$TrayCfgPath = Join-Path $RepoRoot 'configs\tray.local.json'
+
+function Test-IsInstalled {
+    return (Test-Path -LiteralPath $TrayExe) -and (Test-Path -LiteralPath $ProxyExe) -and (Test-Path -LiteralPath $ProxyCfg)
+}
+
+function Test-IsDeployed {
+    if (-not (Test-Path -LiteralPath $TrayCfgPath)) { return $false }
+    try {
+        $cfg = Get-Content -LiteralPath $TrayCfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $gw = [string]$cfg.gateway_url
+        if ([string]::IsNullOrWhiteSpace($gw) -or $gw -match '<your-worker>') {
+            return $false
+        }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+Write-Host '================================================================'
+Write-Host '  AllInCode MCP — One-Click Setup & Launcher (Windows)'
+Write-Host '================================================================'
+
+if (-not (Get-Command 'node' -ErrorAction SilentlyContinue) -or -not (Get-Command 'npm' -ErrorAction SilentlyContinue)) {
+    Write-Host ''
+    Write-Host '[MISSING PREREQUISITE] Node.js 22+ is required before running AllInCode MCP.' -ForegroundColor Yellow
+    Write-Host 'Download & install it from: https://nodejs.org/'
+    Write-Host 'Then double-click Start-AllInCode.bat again.'
+    if (-not $DryRun -and [Environment]::UserInteractive) {
+        [void](Read-Host "`nPress Enter to close")
+    }
+    exit 1
+}
+
+$needInstall = $ForceSetup -or (-not (Test-IsInstalled))
+$needDeploy = $ForceSetup -or (-not (Test-IsDeployed))
+
+if ($DryRun) {
+    Write-Host "[DRY RUN] needInstall=$needInstall, needDeploy=$needDeploy"
+    Write-Host "[DRY RUN] Would run install.ps1 (if needed) -> deploy-cloudflare.ps1 (if needed) -> launch $TrayExe"
+    exit 0
+}
+
+if ($needInstall) {
+    Write-Host "`n[Step 1/2] Installing dependencies, tools, and AllInCodeTray.exe..."
+    $installArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'install.ps1'))
+    if ($SkipSerena) { $installArgs += '-SkipSerena' }
+    & powershell.exe @installArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "install.ps1 failed with exit code $LASTEXITCODE"
+    }
+}
+
+if ($needDeploy) {
+    Write-Host "`n[Step 2/2] Deploying Cloudflare Gateway & configuring your Admin password..."
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'deploy-cloudflare.ps1')
+    if ($LASTEXITCODE -ne 0) {
+        throw "deploy-cloudflare.ps1 failed with exit code $LASTEXITCODE"
+    }
+    # deploy-cloudflare.ps1 already prompts to launch AllInCodeTray.exe and holds the window open
+    exit 0
+}
+
+# Already installed and deployed: launch AllInCodeTray.exe directly
+Write-Host "`nAllInCode MCP is already set up. Launching AllInCodeTray.exe..."
+Start-Process -FilePath $TrayExe -WorkingDirectory $RepoRoot
+exit 0
