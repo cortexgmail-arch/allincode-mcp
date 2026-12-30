@@ -1,7 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-title AllInCode MCP — One-Click Setup ^& Launcher
+title AllInCode MCP - One-Click Setup ^& Launcher
 
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\bootstrap-windows.ps1" %*
 set "EXIT_CODE=%ERRORLEVEL%"

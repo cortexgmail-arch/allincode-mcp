@@ -118,6 +118,22 @@ function New-RandomHex {
     return ($buf | ForEach-Object { $_.ToString('x2') }) -join ''
 }
 
+function Get-RemoteText {
+    param([string]$Uri)
+    $resp = Invoke-WebRequest -Uri $Uri -Headers $GitHubHeaders -TimeoutSec 30 -UseBasicParsing
+    if ($resp.Content -is [byte[]]) {
+        return [System.Text.Encoding]::UTF8.GetString($resp.Content)
+    }
+    $text = [string]$resp.Content
+    # Fallback if raw bytes were returned via RawContentStream
+    if ([string]::IsNullOrWhiteSpace($text) -and $null -ne $resp.RawContentStream) {
+        $resp.RawContentStream.Position = 0
+        $sr = New-Object System.IO.StreamReader($resp.RawContentStream, [System.Text.Encoding]::UTF8)
+        try { return $sr.ReadToEnd() } finally { $sr.Dispose() }
+    }
+    return $text
+}
+
 function Verify-AssetChecksum {
     param(
         [object]$Release,
@@ -132,8 +148,8 @@ function Verify-AssetChecksum {
     if ($ChecksumPattern -eq 'per-asset') {
         $csAsset = $Release.assets | Where-Object { $_.name -eq "${AssetName}.sha256" } | Select-Object -First 1
         if ($null -ne $csAsset) {
-            $csText = ([string](Invoke-RestMethod -Uri $csAsset.browser_download_url -Headers $GitHubHeaders -TimeoutSec 30)).Trim()
-            if ($csText -match '^([0-9a-fA-F]{64})(?:\s|\*|$)') {
+            $csText = (Get-RemoteText -Uri $csAsset.browser_download_url).Trim()
+            if ($csText -match '(?:^|\s|=)([0-9a-fA-F]{64})(?:\s|\*|$)') {
                 $expectedHash = $Matches[1].ToLowerInvariant()
                 $sourceLabel = $csAsset.name
             } else {
@@ -143,7 +159,7 @@ function Verify-AssetChecksum {
     } elseif (-not [string]::IsNullOrWhiteSpace($ChecksumPattern)) {
         $csAsset = $Release.assets | Where-Object { $_.name -match $ChecksumPattern } | Select-Object -First 1
         if ($null -ne $csAsset) {
-            $csText = [string](Invoke-RestMethod -Uri $csAsset.browser_download_url -Headers $GitHubHeaders -TimeoutSec 30)
+            $csText = Get-RemoteText -Uri $csAsset.browser_download_url
             foreach ($line in ($csText -split "`r?`n")) {
                 if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
                     if ($Matches[2] -eq $AssetName) {

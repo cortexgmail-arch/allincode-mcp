@@ -41,7 +41,7 @@ function Test-IsDeployed {
 }
 
 Write-Host '================================================================'
-Write-Host '  AllInCode MCP — One-Click Setup & Launcher (Windows)'
+Write-Host '  AllInCode MCP - One-Click Setup & Launcher (Windows)'
 Write-Host '================================================================'
 
 if (-not (Get-Command 'node' -ErrorAction SilentlyContinue) -or -not (Get-Command 'npm' -ErrorAction SilentlyContinue)) {
