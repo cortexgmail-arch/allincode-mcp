@@ -275,14 +275,16 @@ export class GatewayStateDO implements DurableObject {
       setActivePollBroker(this.pollBroker);
       let body: { req_id?: string; status?: number; headers?: Record<string, string>; body?: string } = {};
       try {
-        const encoding = (request.headers.get("content-encoding") ?? "").toLowerCase();
-        if (encoding.includes("gzip") && request.body && typeof DecompressionStream !== "undefined") {
-          const decompressed = request.body.pipeThrough(new DecompressionStream("gzip"));
-          const text = await new Response(decompressed).text();
-          body = JSON.parse(text) as typeof body;
+        const rawBytes = new Uint8Array(await request.arrayBuffer());
+        const isGzipMagic = rawBytes.length >= 2 && rawBytes[0] === 0x1f && rawBytes[1] === 0x8b;
+        let text: string;
+        if (isGzipMagic && typeof DecompressionStream !== "undefined") {
+          const decompressed = new Response(rawBytes).body!.pipeThrough(new DecompressionStream("gzip"));
+          text = await new Response(decompressed).text();
         } else {
-          body = (await request.json()) as typeof body;
+          text = new TextDecoder().decode(rawBytes);
         }
+        body = JSON.parse(text) as typeof body;
       } catch {
         return jsonResponse({ error: "Malformed JSON." }, { status: 400 });
       }

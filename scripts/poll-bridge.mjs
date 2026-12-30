@@ -19,7 +19,7 @@ const LEGACY_CLIENT_TOKEN = (process.env.MCP_CLIENT_TOKEN || "").trim();
 const BRIDGE_TOKEN = DEDICATED_BRIDGE_TOKEN || LEGACY_CLIENT_TOKEN;
 const LOCAL_PROXY_AUTH_TOKEN = (process.env.LOCAL_PROXY_AUTH_TOKEN || "").trim();
 const POLL_WORKERS = Number.parseInt(process.env.POLL_WORKERS || "4", 10) || 4;
-const WAIT_MS = Number.parseInt(process.env.POLL_WAIT_MS || "12000", 10) || 12000;
+const WAIT_MS = Number.parseInt(process.env.POLL_WAIT_MS || "8000", 10) || 8000;
 const LOCAL_TIMEOUT_MS = Number.parseInt(process.env.POLL_LOCAL_TIMEOUT_MS || "12000", 10) || 12000;
 const REPLY_TIMEOUT_MS = 12_000;
 const READINESS_INTERVAL_MS = 3_000;
@@ -312,9 +312,15 @@ async function submitReplyWithRetry(reqId, result) {
         headers,
         body: bodyToSend
       });
-      if (resp.ok || (resp.status >= 400 && resp.status < 500)) {
+      if (resp.ok) {
         return;
       }
+      const errText = await resp.text().catch(() => "");
+      if (resp.status >= 400 && resp.status < 500) {
+        console.error(`[allincode-poll-bridge] reply HTTP ${resp.status} for ${reqId}: ${errText.slice(0, 200)}`);
+        return;
+      }
+      console.error(`[allincode-poll-bridge] reply HTTP ${resp.status} for ${reqId} (attempt ${attempt + 1})`);
       if (attempt < retryDelays.length) {
         await new Promise((r) => setTimeout(r, retryDelays[attempt]));
       }
