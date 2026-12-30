@@ -27,7 +27,7 @@ export interface VerifyGateResult {
 }
 
 export interface VerifyProjectResult {
-  ok: boolean;
+  ok: boolean | null;
   status?: "completed" | "running";
   verify_id?: string;
   stack: "python" | "rust" | "node";
@@ -67,6 +67,11 @@ interface ExecResult {
   durationMs: number;
 }
 
+export function stripAnsi(text: string): string {
+  // Strip CSI / OSC ANSI escape sequences so tool output parsers never match color codes.
+  return text.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "").replace(/\x1b\][^\x07]*\x07/g, "");
+}
+
 async function runGateCommand(
   executable: string,
   args: string[],
@@ -85,7 +90,7 @@ async function runGateCommand(
     return {
       exitCode: 0,
       enoent: false,
-      output: `${stdout}\n${stderr}`.trim(),
+      output: stripAnsi(`${stdout}\n${stderr}`).trim(),
       durationMs: Date.now() - start
     };
   } catch (err) {
@@ -101,7 +106,9 @@ async function runGateCommand(
     return {
       exitCode: typeof e.code === "number" ? e.code : 1,
       enoent: isNotFound,
-      output: `${e.stdout ?? ""}\n${e.stderr ?? ""}\n${isNotFound ? "" : (e.stdout || e.stderr ? "" : (e.message ?? ""))}`.trim(),
+      output: stripAnsi(
+        `${e.stdout ?? ""}\n${e.stderr ?? ""}\n${isNotFound ? "" : (e.stdout || e.stderr ? "" : (e.message ?? ""))}`
+      ).trim(),
       durationMs: Date.now() - start
     };
   }
@@ -126,16 +133,25 @@ function parseRuffFormatErrors(output: string): VerifyErrorItem[] {
   return items;
 }
 
+function looksLikeSourceFile(candidate: string): boolean {
+  const trimmed = candidate.trim();
+  if (!trimmed || /\s{2,}/.test(trimmed)) return false;
+  if (/^(Start at|Duration|Time|Date)\b/i.test(trimmed)) return false;
+  // Require a path separator or file extension (e.g. .ts, .py, .rs, .js, .tsx)
+  return /[\\/]/.test(trimmed) || /\.[a-z0-9]{1,8}$/i.test(trimmed);
+}
+
 function parseFileLineRuleErrors(output: string): VerifyErrorItem[] {
+  const cleanOutput = stripAnsi(output);
   const items: VerifyErrorItem[] = [];
-  for (const raw of output.split(/\r?\n/)) {
+  for (const raw of cleanOutput.split(/\r?\n/)) {
     const line = raw.trim();
     if (!line) continue;
     // Matches `path/file.py:12:5: F401 unused import` or `src/main.rs:10:5: error[E0425]: ...`
     const m = /^(.+?):(\d+)(?::\d+)?:\s*([A-Z]+\d+|error(?:\[[^\]]+\])?|warning(?:\[[^\]]+\])?)?:?\s*(.+)$/.exec(
       line
     );
-    if (m) {
+    if (m && looksLikeSourceFile(m[1]!) && !/^\d+$/.test(m[4]!.trim())) {
       const rule = m[3]?.trim();
       items.push({
         file: m[1]!.replace(/\\/g, "/"),
@@ -146,7 +162,7 @@ function parseFileLineRuleErrors(output: string): VerifyErrorItem[] {
     }
   }
   if (items.length === 0) {
-    const fallbackLines = output
+    const fallbackLines = cleanOutput
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter((l) => l.length > 0 && !/^Found \d+ error/i.test(l));
@@ -233,12 +249,55 @@ function parsePytestErrors(output: string): VerifyErrorItem[] {
   return items;
 }
 
+export function parseNodeTestErrors(output: string): VerifyErrorItem[] {
+  const cleanOutput = stripAnsi(output);
+  const lines = cleanOutput.split(/\r?\n/);
+  const items: VerifyErrorItem[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!.trim();
+    // Vitest / Jest failure header: `FAIL packages/foo/bar.test.ts > suite > test name`
+    const failMatch = /^FAIL\s+([^\s>]+)(?:\s*>\s*(.+))?$/.exec(line);
+    if (failMatch) {
+      const file = failMatch[1]!.replace(/\\/g, "/");
+      const testName = failMatch[2]?.trim();
+      let detail = "";
+      let lineNo: number | undefined;
+      for (let j = i + 1; j < Math.min(i + 15, lines.length); j++) {
+        const next = lines[j]!.trim();
+        if (!next) continue;
+        if (/^FAIL\s+/.test(next) || /^⎯+/.test(next)) break;
+        if (!detail && /^(AssertionError|Error|TypeError|RangeError|ReferenceError|GatewayError|SyntaxError|Expected|FAIL):?/i.test(next)) {
+          detail = next;
+        }
+        const loc = /^[❯>]\s+(.+?):(\d+)(?::\d+)?/.exec(next);
+        if (loc && lineNo === undefined) {
+          lineNo = Number.parseInt(loc[2]!, 10);
+        }
+      }
+      const combinedMsg = [testName, detail].filter(Boolean).join(" — ") || line;
+      items.push({
+        file,
+        ...(lineNo !== undefined ? { line: lineNo } : {}),
+        rule: "test",
+        message: cleanMessage(combinedMsg)
+      });
+    }
+  }
+
+  if (items.length > 0) {
+    return items;
+  }
+  return parseGenericErrors(cleanOutput, "test");
+}
+
 function parseGenericErrors(output: string, rule: string): VerifyErrorItem[] {
-  const lines = output
+  const cleanOutput = stripAnsi(output);
+  const lines = cleanOutput
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter((l) => l.length > 0);
-  const tsMatched = parseFileLineRuleErrors(output);
+  const tsMatched = parseFileLineRuleErrors(cleanOutput);
   if (tsMatched.length > 0 && tsMatched[0]?.file) {
     return tsMatched;
   }
@@ -408,9 +467,7 @@ async function executeVerifyGates(
 
     if (scripts.test) {
       const t = await runGateCommand("npm", ["test"], targetDir);
-      pushGate("npm_test", t, "npm is not installed on this host.", (out) =>
-        parseGenericErrors(out, "test")
-      );
+      pushGate("npm_test", t, "npm is not installed on this host.", parseNodeTestErrors);
     } else {
       gates.push({
         name: "npm_test",
@@ -440,7 +497,7 @@ export async function verifyProject(
   workspaceRoot: string,
   input: VerifyProjectInput = {}
 ): Promise<VerifyProjectResult> {
-  const waitSeconds = Math.min(Math.max(0, input.wait_seconds ?? 15), 20);
+  const waitSeconds = Math.min(Math.max(0, input.wait_seconds ?? 8), 20);
 
   if (input.verify_id) {
     const existing = activeVerifyJobs.get(input.verify_id);
@@ -460,7 +517,7 @@ export async function verifyProject(
     if (existing.error) throw existing.error;
     if (existing.result) return existing.result;
     return {
-      ok: false,
+      ok: null,
       status: "running",
       verify_id: existing.verifyId,
       stack: existing.stack,
@@ -537,7 +594,7 @@ export async function verifyProject(
   if (record.error) throw record.error;
   if (record.result) return record.result;
   return {
-    ok: false,
+    ok: null,
     status: "running",
     verify_id: verifyId,
     stack,

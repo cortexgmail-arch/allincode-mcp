@@ -2,9 +2,33 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
+const PACKAGE_TOOLS_BIN_DIR = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "..",
+  "..",
+  "..",
+  "tools",
+  "bin"
+);
+
+function resolveToolBinary(binName: string, workspaceRoot?: string): string | null {
+  if (workspaceRoot) {
+    const wsBin = path.join(workspaceRoot, "tools", "bin", binName);
+    if (fs.existsSync(wsBin)) {
+      return wsBin;
+    }
+  }
+  const bundledBin = path.join(PACKAGE_TOOLS_BIN_DIR, binName);
+  if (fs.existsSync(bundledBin)) {
+    return bundledBin;
+  }
+  return null;
+}
 
 export interface BinaryProbeResult {
   available: boolean;
@@ -56,68 +80,31 @@ async function probeExecutable(
 }
 
 export function resolveAstGrepExecutable(workspaceRoot: string): string {
-  const localBin = path.join(
-    workspaceRoot,
-    "tools",
-    "bin",
-    process.platform === "win32" ? "ast-grep.exe" : "ast-grep"
-  );
-  if (fs.existsSync(localBin)) {
-    return localBin;
-  }
-  return "ast-grep";
+  const binName = process.platform === "win32" ? "ast-grep.exe" : "ast-grep";
+  return resolveToolBinary(binName, workspaceRoot) ?? "ast-grep";
 }
 
 export function resolveCbmExecutable(workspaceRoot: string): string {
-  const localBin = path.join(
-    workspaceRoot,
-    "tools",
-    "bin",
-    process.platform === "win32" ? "codebase-memory-mcp.exe" : "codebase-memory-mcp"
-  );
-  if (fs.existsSync(localBin)) {
-    return localBin;
-  }
-  return "codebase-memory-mcp";
+  const binName =
+    process.platform === "win32" ? "codebase-memory-mcp.exe" : "codebase-memory-mcp";
+  return resolveToolBinary(binName, workspaceRoot) ?? "codebase-memory-mcp";
 }
 
 export function resolveRipgrepExecutable(workspaceRoot?: string): string {
-  if (workspaceRoot) {
-    const localBin = path.join(
-      workspaceRoot,
-      "tools",
-      "bin",
-      process.platform === "win32" ? "rg.exe" : "rg"
-    );
-    if (fs.existsSync(localBin)) {
-      return localBin;
-    }
-  }
-  return "rg";
+  const binName = process.platform === "win32" ? "rg.exe" : "rg";
+  return resolveToolBinary(binName, workspaceRoot) ?? "rg";
 }
 
 export function resolveUvExecutable(workspaceRoot?: string): string {
-  if (workspaceRoot) {
-    const localBin = path.join(
-      workspaceRoot,
-      "tools",
-      "bin",
-      process.platform === "win32" ? "uv.exe" : "uv"
-    );
-    if (fs.existsSync(localBin)) {
-      return localBin;
-    }
-  }
-  return "uv";
+  const binName = process.platform === "win32" ? "uv.exe" : "uv";
+  return resolveToolBinary(binName, workspaceRoot) ?? "uv";
 }
 
 export function resolveSerenaExecutable(workspaceRoot?: string): string {
   const binName = process.platform === "win32" ? "serena.exe" : "serena";
-  if (workspaceRoot) {
-    const workspaceBin = path.join(workspaceRoot, "tools", "bin", binName);
-    if (fs.existsSync(workspaceBin)) {
-      return workspaceBin;
-    }
+  const bundled = resolveToolBinary(binName, workspaceRoot);
+  if (bundled) {
+    return bundled;
   }
   const localBin = path.join(os.homedir(), ".local", "bin", binName);
   if (fs.existsSync(localBin)) {

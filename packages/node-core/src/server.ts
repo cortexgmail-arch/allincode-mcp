@@ -280,7 +280,7 @@ export function createNodeCoreServer(
     {
       title: "Run Async Job",
       description:
-        "Run a shell command inside a jailed project_dir with request_id idempotency and bounded 4 MB log capture. Uses Windows PowerShell 5.1 on win32 (chain commands with ';', not '&&') and bash -lc on POSIX. Waits up to wait_seconds before returning a running job_id for streaming via job_logs. Supports queue_if_offline when called through the gateway.",
+        "Run a shell command inside a jailed project_dir with request_id idempotency and bounded 4 MB log capture. Uses Windows PowerShell 5.1 on win32 (chain commands with ';', not '&&') and bash -lc on POSIX. Waits up to wait_seconds (default 5s; prefer <= 8s for long commands to avoid MCP client timeouts) before returning a running job_id for streaming via job_logs. Supports queue_if_offline when called through the gateway.",
       inputSchema: {
         command: z.string().min(1).max(4096),
         project_dir: z.string().max(512).optional(),
@@ -368,7 +368,7 @@ export function createNodeCoreServer(
     {
       title: "Verify Project",
       description:
-        "Unified project verification gate. Auto-detects Python (ruff format, ruff check, ty/mypy, pytest), Rust (cargo fmt/clippy/check/test), or Node/TS (npm run typecheck/test) and returns compact structured errors capped by max_errors. Waits up to wait_seconds (default 15s) before returning status='running' and verify_id for non-blocking polling.",
+        "Unified project verification gate. Auto-detects Python (ruff format, ruff check, ty/mypy, pytest), Rust (cargo fmt/clippy/check/test), or Node/TS (npm run typecheck/test) and returns compact structured errors capped by max_errors. Waits up to wait_seconds (default 8s) before returning status='running', ok=null, and verify_id for non-blocking polling.",
       inputSchema: {
         project_dir: z.string().max(512).optional(),
         stack: z.enum(["auto", "python", "rust", "node"]).default("auto"),

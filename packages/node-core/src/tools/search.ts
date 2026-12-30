@@ -129,9 +129,13 @@ export async function searchCode(
       if (execErr.code === 1) {
         return { mode: "text", query, matches: [], truncated: false };
       }
+      const detail =
+        execErr.stderr?.trim() ||
+        execErr.message?.trim() ||
+        `exit code ${execErr.code ?? "unknown"}`;
       throw new GatewayError(
         ERROR_CODES.INVALID_PARAMS,
-        `ripgrep search failed: ${(execErr.stderr ?? execErr.message ?? "unknown error").trim()}`
+        `ripgrep search failed: ${detail}`
       );
     }
 
@@ -209,9 +213,13 @@ export async function searchCode(
     } else if (execErr.code === 1 && !(execErr.stderr ?? "").trim()) {
       return { mode: "ast", pattern, lang, matches: [], truncated: false };
     } else {
+      const detail =
+        execErr.stderr?.trim() ||
+        execErr.message?.trim() ||
+        `exit code ${execErr.code ?? "unknown"}`;
       throw new GatewayError(
         ERROR_CODES.INVALID_PARAMS,
-        `ast-grep search failed: ${(execErr.stderr ?? execErr.message ?? "unknown error").trim()}`
+        `ast-grep search failed: ${detail}`
       );
     }
   }
