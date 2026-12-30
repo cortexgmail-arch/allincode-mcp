@@ -13,6 +13,8 @@ coverage/
 
 # Logs
 *.log
+_live_test_logs/
+.serena/
 
 # Temporary test databases (SQLite / WAL / SHM)
 *.db

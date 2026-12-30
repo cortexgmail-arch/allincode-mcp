@@ -15,8 +15,10 @@ import {
   type McpSessionRecord,
   type MergedToolsIndex
 } from "../mcp/handler.js";
+import { OutboundPollBroker } from "../proxy/poll-bridge.js";
 import {
   CircuitBreakerRegistry,
+  setActivePollBroker,
   type DecryptedHeadersCacheEntry
 } from "../proxy/upstream.js";
 import { jsonResponse, verifyTokenSecret } from "../security/auth.js";
@@ -44,6 +46,7 @@ export class GatewayStateDO implements DurableObject {
   private readonly rateLimits = new Map<string, LoginRateLimitEntry>();
   private readonly oauthCodes = new Map<string, OAuthAuthCodeRecord>();
   private readonly circuitBreakers: CircuitBreakerRegistry;
+  private readonly pollBroker = new OutboundPollBroker();
   private readonly jobOwners = new Map<string, string>();
   private cachedTools: readonly McpTool[] | null = null;
   private mergedToolsCache: MergedToolsIndex | null = null;
@@ -55,6 +58,7 @@ export class GatewayStateDO implements DurableObject {
     // DurableObjectStorage.sql conforms structurally to SqlStorageLike.
     this.store = new GatewayStore(ctx.storage.sql as unknown as SqlStorageLike);
     this.circuitBreakers = new CircuitBreakerRegistry({ nowFn: () => this.store.now() });
+    setActivePollBroker(this.pollBroker);
   }
 
   public getCircuitBreakers(): CircuitBreakerRegistry {
@@ -101,11 +105,46 @@ export class GatewayStateDO implements DurableObject {
   }
 
   public async fetch(request: Request): Promise<Response> {
+    setActivePollBroker(this.pollBroker);
     const url = new URL(request.url);
 
     // 0. OAuth 2.1 Discovery, Authorization & Token endpoints (MCP 2025-11-25)
     if (isOAuthRoute(url.pathname)) {
       return handleOAuthRequest(request, this.env, this.store, this.oauthCodes);
+    }
+
+    // 0b. Outbound HTTPS-443 Long-Poll Node Bridge
+    if (url.pathname === "/node-poll/next" && request.method.toUpperCase() === "POST") {
+      setActivePollBroker(this.pollBroker);
+      let body: { channels?: string[]; wait_ms?: number } = {};
+      try {
+        body = (await request.json()) as { channels?: string[]; wait_ms?: number };
+      } catch {
+        body = {};
+      }
+      const channels = Array.isArray(body.channels)
+        ? body.channels.filter((c): c is string => typeof c === "string")
+        : [];
+      const job = await this.pollBroker.waitForNext(channels, body.wait_ms ?? 20_000);
+      if (!job) {
+        return new Response(null, { status: 204 });
+      }
+      return jsonResponse(job, { status: 200 });
+    }
+
+    if (url.pathname === "/node-poll/reply" && request.method.toUpperCase() === "POST") {
+      setActivePollBroker(this.pollBroker);
+      let body: { req_id?: string; status?: number; headers?: Record<string, string>; body?: string } = {};
+      try {
+        body = (await request.json()) as typeof body;
+      } catch {
+        return jsonResponse({ error: "Malformed JSON." }, { status: 400 });
+      }
+      if (!body.req_id || typeof body.status !== "number" || typeof body.body !== "string") {
+        return jsonResponse({ error: "Missing req_id, status, or body." }, { status: 400 });
+      }
+      const ok = this.pollBroker.submitReply(body.req_id, body.status, body.headers ?? {}, body.body);
+      return jsonResponse({ ok }, { status: ok ? 200 : 404 });
     }
 
     // 1. Admin UI & REST API (strictly scoped under /<ADMIN_SECRET_PATH>/)

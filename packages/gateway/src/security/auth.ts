@@ -278,6 +278,16 @@ export function validateEndpointUrl(
     };
   }
 
+  // Outbound HTTPS-443 long-poll channel (never performs outbound fetch; zero SSRF surface).
+  if (
+    parsed.protocol === "poll:" &&
+    parsed.username === "" &&
+    parsed.password === "" &&
+    /^[a-z0-9][a-z0-9._-]{0,62}$/i.test(parsed.hostname)
+  ) {
+    return { ok: true, url: parsed };
+  }
+
   // Explicit dev-only opt-in strictly for http://127.0.0.1:* (no credentials, no other private hosts).
   if (
     options?.allowLoopbackDev === true &&

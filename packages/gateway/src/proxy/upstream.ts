@@ -13,6 +13,13 @@ import {
 import { decryptEnvelope, type VaultKeyring } from "../crypto/vault.js";
 import type { GatewayStore, StoredConnector } from "../do/store.js";
 import { validateEndpointUrl } from "../security/auth.js";
+import { isPollEndpointUrl, type OutboundPollBroker } from "./poll-bridge.js";
+
+let activePollBroker: OutboundPollBroker | null = null;
+
+export function setActivePollBroker(broker: OutboundPollBroker | null): void {
+  activePollBroker = broker;
+}
 
 export const TOOLS_LIST_TIMEOUT_MS = 15_000;
 export const TOOLS_CALL_TIMEOUT_MS = 25_000;
@@ -199,6 +206,9 @@ export interface DecryptedHeadersCacheEntry {
  */
 export function resolveConnectorEndpoints(connector: Pick<StoredConnector, "type" | "endpoint_url">): string[] {
   const clean = connector.endpoint_url.trim().replace(/\/+$/, "");
+  if (isPollEndpointUrl(clean)) {
+    return [clean];
+  }
   if (connector.type === "remote_http_mcp") {
     return [clean];
   }
@@ -361,18 +371,24 @@ async function sendUpstreamMcpRpcOnce(
     headers["Mcp-Session-Id"] = sessionId;
   }
 
+  const bodyStr = JSON.stringify({
+    jsonrpc: "2.0",
+    id: crypto.randomUUID(),
+    method,
+    params
+  });
+
   try {
-    const response = await fetch(endpointUrl, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: crypto.randomUUID(),
-        method,
-        params
-      }),
-      signal: controller.signal
-    });
+    const response = isPollEndpointUrl(endpointUrl)
+      ? await (activePollBroker
+          ? activePollBroker.dispatch(endpointUrl, headers, bodyStr, timeoutMs)
+          : Promise.reject(new Error("Outbound poll broker is not initialized.")))
+      : await fetch(endpointUrl, {
+          method: "POST",
+          headers,
+          body: bodyStr,
+          signal: controller.signal
+        });
     const rttMs = Math.max(0, Date.now() - start);
 
     if (response.status === 401 || response.status === 403) {

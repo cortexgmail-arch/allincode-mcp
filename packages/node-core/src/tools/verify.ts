@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -27,6 +28,8 @@ export interface VerifyGateResult {
 
 export interface VerifyProjectResult {
   ok: boolean;
+  status?: "completed" | "running";
+  verify_id?: string;
   stack: "python" | "rust" | "node";
   project_dir: string;
   total_duration_ms: number;
@@ -39,7 +42,23 @@ export interface VerifyProjectInput {
   stack?: VerifyStack;
   max_errors?: number;
   pytest_target?: string;
+  wait_seconds?: number;
+  verify_id?: string;
 }
+
+interface AsyncVerifyRecord {
+  verifyId: string;
+  stack: "python" | "rust" | "node";
+  projectDir: string;
+  startedAt: number;
+  completedGates: VerifyGateResult[];
+  result: VerifyProjectResult | null;
+  error: Error | null;
+  donePromise: Promise<void>;
+}
+
+const activeVerifyJobs = new Map<string, AsyncVerifyRecord>();
+const MAX_VERIFY_HISTORY = 32;
 
 interface ExecResult {
   exitCode: number | null;
@@ -245,23 +264,17 @@ function detectStack(targetDir: string, requested: VerifyStack): "python" | "rus
   );
 }
 
-export async function verifyProject(
+async function executeVerifyGates(
   workspaceRoot: string,
-  input: VerifyProjectInput = {}
+  targetDir: string,
+  relProjectDir: string,
+  stack: "python" | "rust" | "node",
+  input: VerifyProjectInput,
+  gates: VerifyGateResult[],
+  totalStart: number,
+  verifyId: string
 ): Promise<VerifyProjectResult> {
-  const totalStart = Date.now();
   const maxErrors = Math.min(Math.max(1, Math.trunc(input.max_errors ?? 25)), 100);
-  const targetDir = resolveJailedPath(workspaceRoot, input.project_dir ?? ".", { allowRoot: true });
-  if (!fs.existsSync(targetDir) || !fs.statSync(targetDir).isDirectory()) {
-    throw new GatewayError(
-      ERROR_CODES.INVALID_PARAMS,
-      `project_dir '${input.project_dir ?? "."}' is not an existing directory.`
-    );
-  }
-  const relProjectDir = toWorkspaceRelativePosix(workspaceRoot, targetDir) || ".";
-  const stack = detectStack(targetDir, input.stack ?? "auto");
-
-  const gates: VerifyGateResult[] = [];
   let remainingBudget = maxErrors;
   let truncated = false;
 
@@ -413,10 +426,120 @@ export async function verifyProject(
   const ok = gates.every((g) => g.status !== "failed");
   return {
     ok,
+    status: "completed",
+    verify_id: verifyId,
     stack,
     project_dir: relProjectDir,
     total_duration_ms: Date.now() - totalStart,
     gates,
     truncated
+  };
+}
+
+export async function verifyProject(
+  workspaceRoot: string,
+  input: VerifyProjectInput = {}
+): Promise<VerifyProjectResult> {
+  const waitSeconds = Math.min(Math.max(0, input.wait_seconds ?? 20), 20);
+
+  if (input.verify_id) {
+    const existing = activeVerifyJobs.get(input.verify_id);
+    if (!existing) {
+      throw new GatewayError(ERROR_CODES.INVALID_PARAMS, `Unknown verify_id '${input.verify_id}'.`);
+    }
+    if (!existing.result && !existing.error && waitSeconds > 0) {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        existing.donePromise,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, waitSeconds * 1000);
+        })
+      ]);
+      if (timer) clearTimeout(timer);
+    }
+    if (existing.error) throw existing.error;
+    if (existing.result) return existing.result;
+    return {
+      ok: false,
+      status: "running",
+      verify_id: existing.verifyId,
+      stack: existing.stack,
+      project_dir: existing.projectDir,
+      total_duration_ms: Date.now() - existing.startedAt,
+      gates: [...existing.completedGates],
+      truncated: false
+    };
+  }
+
+  const totalStart = Date.now();
+  const targetDir = resolveJailedPath(workspaceRoot, input.project_dir ?? ".", { allowRoot: true });
+  if (!fs.existsSync(targetDir) || !fs.statSync(targetDir).isDirectory()) {
+    throw new GatewayError(
+      ERROR_CODES.INVALID_PARAMS,
+      `project_dir '${input.project_dir ?? "."}' is not an existing directory.`
+    );
+  }
+  const relProjectDir = toWorkspaceRelativePosix(workspaceRoot, targetDir) || ".";
+  const stack = detectStack(targetDir, input.stack ?? "auto");
+
+  if (activeVerifyJobs.size >= MAX_VERIFY_HISTORY) {
+    const oldestKey = activeVerifyJobs.keys().next().value;
+    if (oldestKey) activeVerifyJobs.delete(oldestKey);
+  }
+
+  const verifyId = `ver_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+  const completedGates: VerifyGateResult[] = [];
+  const record: AsyncVerifyRecord = {
+    verifyId,
+    stack,
+    projectDir: relProjectDir,
+    startedAt: totalStart,
+    completedGates,
+    result: null,
+    error: null,
+    donePromise: Promise.resolve()
+  };
+
+  record.donePromise = executeVerifyGates(
+    workspaceRoot,
+    targetDir,
+    relProjectDir,
+    stack,
+    input,
+    completedGates,
+    totalStart,
+    verifyId
+  )
+    .then((res) => {
+      record.result = res;
+    })
+    .catch((err: unknown) => {
+      record.error = err instanceof Error ? err : new Error(String(err));
+    });
+
+  activeVerifyJobs.set(verifyId, record);
+
+  if (waitSeconds > 0) {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    await Promise.race([
+      record.donePromise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, waitSeconds * 1000);
+      })
+    ]);
+    if (timer) clearTimeout(timer);
+  }
+
+  if (record.error) throw record.error;
+  if (record.result) return record.result;
+  return {
+    ok: false,
+    status: "running",
+    verify_id: verifyId,
+    stack,
+    project_dir: relProjectDir,
+    total_duration_ms: Date.now() - totalStart,
+    gates: [...completedGates],
+    truncated: false
   };
 }

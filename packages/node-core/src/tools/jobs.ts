@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ERROR_CODES, GatewayError } from "@allincode/shared";
+import { detectDockerBackend, type DockerBackend } from "../runtime/env-detect.js";
 import { resolveJailedPath, toWorkspaceRelativePosix } from "../security/workspace.js";
 import { sha256HexSync } from "./fs-tools.js";
 
@@ -33,12 +34,17 @@ interface InternalJobRecord {
 
 export interface JobRunInput {
   command: string;
-  project_dir?: string;
-  wait_seconds?: number;
-  timeout_seconds?: number;
+  project_dir?: string | undefined;
+  wait_seconds?: number | undefined;
+  timeout_seconds?: number | undefined;
   request_id: string;
-  queue_if_offline?: boolean;
-  ttl_hours?: number;
+  queue_if_offline?: boolean | undefined;
+  ttl_hours?: number | undefined;
+  runtime?: "native" | "docker" | undefined;
+  image?: string | undefined;
+  cpu_cores?: number | undefined;
+  memory_mb?: number | undefined;
+  network_mode?: "none" | "bridge" | "host" | undefined;
 }
 
 export interface JobRunResult {
@@ -91,6 +97,63 @@ function canonicalJson(value: unknown): string {
     pairs.push(`${JSON.stringify(key)}:${canonicalJson(val)}`);
   }
   return `{${pairs.join(",")}}`;
+}
+
+function toWslMountPath(winOrPosixPath: string): string {
+  const m = /^([A-Za-z]):[\\/](.*)$/.exec(winOrPosixPath);
+  if (!m) return winOrPosixPath;
+  const drive = m[1]!.toLowerCase();
+  const rest = m[2]!.replace(/\\/g, "/");
+  return `/mnt/${drive}/${rest}`;
+}
+
+function getDockerInvocation(
+  backend: DockerBackend,
+  jailedCwd: string,
+  input: JobRunInput,
+  command: string
+): { file: string; args: string[]; detached: boolean } {
+  const mountPath = backend.mode === "wsl" ? toWslMountPath(jailedCwd) : path.resolve(jailedCwd);
+  const cpuCores = Math.min(Math.max(0.25, input.cpu_cores ?? 1), 16);
+  const memoryMb = Math.min(Math.max(64, Math.trunc(input.memory_mb ?? 256)), 16384);
+  const networkMode = input.network_mode ?? "none";
+  const image = (input.image ?? "python:3.12-slim").trim();
+
+  const dockerArgs = [
+    "run",
+    "--rm",
+    "--init",
+    "--cap-drop=ALL",
+    "--security-opt=no-new-privileges:true",
+    `--cpus=${cpuCores}`,
+    `--memory=${memoryMb}m`,
+    `--memory-swap=${memoryMb}m`,
+    "--pids-limit=128",
+    `--network=${networkMode}`,
+    "-v",
+    `${mountPath}:/workspace:rw`,
+    "-w",
+    "/workspace",
+    image,
+    "sh",
+    "-lc",
+    command
+  ];
+
+  if (backend.mode === "wsl") {
+    const wslArgs: string[] = [];
+    if (backend.wslDistro) {
+      wslArgs.push("-d", backend.wslDistro);
+    }
+    wslArgs.push("--");
+    if (backend.wslSudo) {
+      wslArgs.push("sudo", "-n");
+    }
+    wslArgs.push("docker", ...dockerArgs);
+    return { file: "wsl.exe", args: wslArgs, detached: false };
+  }
+
+  return { file: "docker", args: dockerArgs, detached: process.platform !== "win32" };
 }
 
 function getShellInvocation(command: string): { file: string; args: string[]; detached: boolean } {
@@ -254,7 +317,19 @@ export class JobManager {
     const logPath = path.join(this.logDir, `${jobId}.log`);
     fs.writeFileSync(logPath, Buffer.alloc(0));
 
-    const shell = getShellInvocation(command);
+    let shell: { file: string; args: string[]; detached: boolean };
+    if (input.runtime === "docker") {
+      const backend = await detectDockerBackend();
+      if (!backend.available) {
+        throw new GatewayError(
+          ERROR_CODES.INVALID_PARAMS,
+          "Docker daemon is not available on host or WSL2. Use runtime='native' or start Docker."
+        );
+      }
+      shell = getDockerInvocation(backend, jailedCwd, input, command);
+    } else {
+      shell = getShellInvocation(command);
+    }
     const startedAt = Date.now();
 
     const child = spawn(shell.file, shell.args, {

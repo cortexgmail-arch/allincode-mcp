@@ -22,6 +22,19 @@ export default {
       return stub.fetch(request);
     }
 
+    // 2b. Outbound HTTPS-443 Long-Poll Node Bridge (/node-poll/next, /node-poll/reply)
+    if (url.pathname === "/node-poll/next" || url.pathname === "/node-poll/reply") {
+      const ok = await verifyBearerToken(request.headers.get("Authorization"), env.MCP_CLIENT_TOKEN);
+      if (!ok) {
+        if (request.body && !request.bodyUsed) {
+          await request.arrayBuffer().catch(() => {});
+        }
+        return jsonResponse({ error: "Unauthorized poll client." }, { status: 401 });
+      }
+      const stub = env.GATEWAY_STATE.get(env.GATEWAY_STATE.idFromName(GLOBAL_DO_NAME));
+      return stub.fetch(request);
+    }
+
     // 3. Admin UI & API under /<ADMIN_SECRET_PATH>/ (auth handled inside DO)
     if (parseAdminRoute(url.pathname, env.ADMIN_SECRET_PATH)) {
       const stub = env.GATEWAY_STATE.get(env.GATEWAY_STATE.idFromName(GLOBAL_DO_NAME));

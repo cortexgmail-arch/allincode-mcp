@@ -27,12 +27,12 @@
     "cbm": {
       "command": "tools/bin/codebase-memory-mcp.exe",
       "args": [],
-      "timeout": "30s",
+      "timeout": "60s",
       "env": {
         "CBM_LOG_LEVEL": "warn"
       },
       "options": {
-        "panicIfInvalid": true,
+        "panicIfInvalid": false,
         "logEnabled": true,
         "toolFilter": {
           "mode": "block",

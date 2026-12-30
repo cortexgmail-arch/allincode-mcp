@@ -1,0 +1,170 @@
+/**
+ * Outbound HTTPS-443 Long-Poll Bridge (`poll://<channel>`).
+ * Enables local/home coding nodes behind strict NAT or DPI-filtered ISPs
+ * (where cloudflared port 7844 is reset) to connect reliably over standard
+ * outbound HTTPS port 443 to Cloudflare Workers Durable Objects.
+ */
+
+export interface PollDispatchPayload {
+  req_id: string;
+  channel: string;
+  endpoint_url: string;
+  headers: Record<string, string>;
+  body: string;
+}
+
+interface PendingRpc {
+  payload: PollDispatchPayload;
+  resolve: (res: Response) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+  dispatched: boolean;
+}
+
+interface PollerWaiter {
+  channels: Set<string>;
+  resolve: (payload: PollDispatchPayload | null) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+export function isPollEndpointUrl(endpointUrl: string): boolean {
+  return endpointUrl.trim().toLowerCase().startsWith("poll://");
+}
+
+export function extractPollChannel(endpointUrl: string): string {
+  const u = new URL(endpointUrl);
+  return u.hostname.toLowerCase();
+}
+
+export class OutboundPollBroker {
+  private readonly pendingByReqId = new Map<string, PendingRpc>();
+  private readonly queuedByChannel = new Map<string, PendingRpc[]>();
+  private readonly waiters: PollerWaiter[] = [];
+
+  public dispatch(
+    endpointUrl: string,
+    headers: Record<string, string>,
+    body: string,
+    timeoutMs: number
+  ): Promise<Response> {
+    const channel = extractPollChannel(endpointUrl);
+    const reqId = `pr_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+
+    // Strip hop-by-hop / auth headers; only forward MCP protocol headers
+    const fwdHeaders: Record<string, string> = {};
+    for (const [k, v] of Object.entries(headers)) {
+      const lower = k.toLowerCase();
+      if (
+        lower === "content-type" ||
+        lower === "accept" ||
+        lower === "mcp-protocol-version" ||
+        lower === "mcp-session-id"
+      ) {
+        fwdHeaders[k] = v;
+      }
+    }
+
+    const payload: PollDispatchPayload = {
+      req_id: reqId,
+      channel,
+      endpoint_url: endpointUrl,
+      headers: fwdHeaders,
+      body
+    };
+
+    return new Promise<Response>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.removePending(reqId, channel);
+        const err = new Error(`Outbound poll node '${channel}' did not respond within ${timeoutMs}ms.`);
+        err.name = "AbortError";
+        reject(err);
+      }, timeoutMs);
+
+      const entry: PendingRpc = {
+        payload,
+        resolve,
+        reject,
+        timer,
+        dispatched: false
+      };
+      this.pendingByReqId.set(reqId, entry);
+
+      // Wake a parked poller watching this channel immediately
+      const waiterIdx = this.waiters.findIndex((w) => w.channels.has(channel));
+      if (waiterIdx !== -1) {
+        const waiter = this.waiters.splice(waiterIdx, 1)[0]!;
+        clearTimeout(waiter.timer);
+        entry.dispatched = true;
+        waiter.resolve(payload);
+        return;
+      }
+
+      // Otherwise queue briefly until a poller reconnects
+      const q = this.queuedByChannel.get(channel) ?? [];
+      q.push(entry);
+      this.queuedByChannel.set(channel, q);
+    });
+  }
+
+  public waitForNext(channels: string[], waitMs = 20_000): Promise<PollDispatchPayload | null> {
+    const normalized = channels
+      .map((c) => c.trim().toLowerCase())
+      .filter((c) => c.length > 0);
+    if (normalized.length === 0) {
+      return Promise.resolve(null);
+    }
+
+    // Return immediately if any requested channel already has a queued request
+    for (const ch of normalized) {
+      const q = this.queuedByChannel.get(ch);
+      if (q && q.length > 0) {
+        const next = q.shift()!;
+        if (q.length === 0) this.queuedByChannel.delete(ch);
+        next.dispatched = true;
+        return Promise.resolve(next.payload);
+      }
+    }
+
+    const clampedWait = Math.min(Math.max(1000, waitMs), 25_000);
+    return new Promise<PollDispatchPayload | null>((resolve) => {
+      const waiter: PollerWaiter = {
+        channels: new Set(normalized),
+        resolve,
+        timer: setTimeout(() => {
+          const idx = this.waiters.indexOf(waiter);
+          if (idx !== -1) this.waiters.splice(idx, 1);
+          resolve(null);
+        }, clampedWait)
+      };
+      this.waiters.push(waiter);
+    });
+  }
+
+  public submitReply(
+    reqId: string,
+    status: number,
+    headers: Record<string, string>,
+    body: string
+  ): boolean {
+    const entry = this.pendingByReqId.get(reqId);
+    if (!entry) return false;
+    clearTimeout(entry.timer);
+    this.removePending(reqId, entry.payload.channel);
+    const respHeaders = new Headers();
+    for (const [k, v] of Object.entries(headers)) {
+      if (typeof v === "string") respHeaders.set(k, v);
+    }
+    entry.resolve(new Response(body, { status, headers: respHeaders }));
+    return true;
+  }
+
+  private removePending(reqId: string, channel: string): void {
+    this.pendingByReqId.delete(reqId);
+    const q = this.queuedByChannel.get(channel);
+    if (q) {
+      const idx = q.findIndex((item) => item.payload.req_id === reqId);
+      if (idx !== -1) q.splice(idx, 1);
+      if (q.length === 0) this.queuedByChannel.delete(channel);
+    }
+  }
+}

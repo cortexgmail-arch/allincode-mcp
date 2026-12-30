@@ -84,17 +84,58 @@ export function resolveRipgrepExecutable(): string {
   return "rg";
 }
 
-export async function isDockerDaemonAvailable(): Promise<boolean> {
-  try {
-    await execFileAsync("docker", ["info", "--format", "{{.ServerVersion}}"], {
-      timeout: 3000,
+export interface DockerBackend {
+  available: boolean;
+  mode: "native" | "wsl" | "none";
+  wslDistro?: string;
+  wslSudo?: boolean;
+}
+
+export async function detectDockerBackend(): Promise<DockerBackend> {
+  const probes: Array<Promise<DockerBackend>> = [
+    execFileAsync("docker", ["info", "--format", "{{.ServerVersion}}"], {
+      timeout: 2500,
       windowsHide: true,
       maxBuffer: 64 * 1024
-    });
-    return true;
-  } catch {
-    return false;
+    }).then(() => ({ available: true, mode: "native" as const }))
+  ];
+
+  // On Windows, probe WSL2 Docker in parallel (direct user + non-interactive `sudo -n`).
+  // Avoid `wsl -u root` because systemd-enabled WSL2 distros can stall 15s+ starting user@0.service.
+  if (process.platform === "win32") {
+    const candidates: Array<{ distro: string; sudo: boolean }> = [
+      { distro: "Ubuntu", sudo: false },
+      { distro: "Ubuntu", sudo: true }
+    ];
+    for (const candidate of candidates) {
+      const dockerCmd = candidate.sudo
+        ? ["sudo", "-n", "docker", "info", "--format", "{{.ServerVersion}}"]
+        : ["docker", "info", "--format", "{{.ServerVersion}}"];
+      probes.push(
+        execFileAsync("wsl.exe", ["-d", candidate.distro, "--", ...dockerCmd], {
+          timeout: 3500,
+          windowsHide: true,
+          maxBuffer: 64 * 1024
+        }).then(() => ({
+          available: true,
+          mode: "wsl" as const,
+          wslDistro: candidate.distro,
+          ...(candidate.sudo ? { wslSudo: true } : {})
+        }))
+      );
+    }
   }
+
+  try {
+    return await Promise.any(probes);
+  } catch {
+    return { available: false, mode: "none" };
+  }
+}
+
+export async function isDockerDaemonAvailable(): Promise<boolean> {
+  const backend = await detectDockerBackend();
+  return backend.available;
 }
 
 export async function detectHostCapabilities(workspaceRoot: string): Promise<HostCapabilities> {

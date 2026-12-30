@@ -265,7 +265,12 @@ export function createNodeCoreServer(
         timeout_seconds: z.number().int().min(1).max(600).optional(),
         request_id: z.string().min(1).max(128),
         queue_if_offline: z.boolean().optional(),
-        ttl_hours: z.number().positive().finite().max(24 * 30).optional()
+        ttl_hours: z.number().positive().finite().max(24 * 30).optional(),
+        runtime: z.enum(["native", "docker"]).optional(),
+        image: z.string().min(1).max(256).optional(),
+        cpu_cores: z.number().min(0.25).max(16).optional(),
+        memory_mb: z.number().int().min(64).max(16384).optional(),
+        network_mode: z.enum(["none", "bridge", "host"]).optional()
       },
       annotations: {
         readOnlyHint: false,
@@ -340,12 +345,14 @@ export function createNodeCoreServer(
     {
       title: "Verify Project",
       description:
-        "Unified project verification gate. Auto-detects Python (ruff format, ruff check, ty/mypy, pytest), Rust (cargo fmt/clippy/check/test), or Node/TS (npm run typecheck/test) and returns compact structured errors capped by max_errors.",
+        "Unified project verification gate. Auto-detects Python (ruff format, ruff check, ty/mypy, pytest), Rust (cargo fmt/clippy/check/test), or Node/TS (npm run typecheck/test) and returns compact structured errors capped by max_errors. Waits up to wait_seconds (default 15s) before returning status='running' and verify_id for non-blocking polling.",
       inputSchema: {
         project_dir: z.string().max(512).optional(),
         stack: z.enum(["auto", "python", "rust", "node"]).default("auto"),
         max_errors: z.number().int().min(1).max(100).optional(),
-        pytest_target: z.string().max(512).optional()
+        pytest_target: z.string().max(512).optional(),
+        wait_seconds: z.number().min(0).max(20).optional(),
+        verify_id: z.string().min(1).max(64).optional()
       },
       annotations: {
         readOnlyHint: true,

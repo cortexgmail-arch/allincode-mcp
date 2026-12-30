@@ -170,7 +170,11 @@ export async function searchCode(
   }
 
   const exe = resolveAstGrepExecutable(workspaceRoot);
-  const args = ["run", "--pattern", pattern, "--lang", lang, "--json=compact", targetDir];
+  const args = ["run", "--pattern", pattern, "--lang", lang, "--json=compact"];
+  if (input.glob && input.glob.trim().length > 0) {
+    args.push("--globs", input.glob.trim());
+  }
+  args.push("--globs", "!tools/**", targetDir);
 
   let stdout = "";
   try {
