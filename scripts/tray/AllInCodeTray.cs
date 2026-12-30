@@ -459,6 +459,46 @@ namespace AllInCodeTray
             return null;
         }
 
+        private static string DetectWindowsSystemProxy()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Internet Settings", false))
+                {
+                    if (key == null) return null;
+                    object enableObj = key.GetValue("ProxyEnable");
+                    int enabled = enableObj != null ? Convert.ToInt32(enableObj) : 0;
+                    if (enabled == 0) return null;
+                    string server = Convert.ToString(key.GetValue("ProxyServer") ?? "").Trim();
+                    if (string.IsNullOrWhiteSpace(server)) return null;
+                    if (server.Contains("="))
+                    {
+                        string httpsProxy = null;
+                        string httpProxy = null;
+                        foreach (string part in server.Split(';'))
+                        {
+                            string p = part.Trim();
+                            if (p.StartsWith("https=", StringComparison.OrdinalIgnoreCase))
+                                httpsProxy = p.Substring(6).Trim();
+                            else if (p.StartsWith("http=", StringComparison.OrdinalIgnoreCase))
+                                httpProxy = p.Substring(5).Trim();
+                        }
+                        server = !string.IsNullOrWhiteSpace(httpsProxy) ? httpsProxy : httpProxy;
+                    }
+                    if (string.IsNullOrWhiteSpace(server)) return null;
+                    if (!server.Contains("://"))
+                    {
+                        server = "http://" + server;
+                    }
+                    return server;
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         private static string ResolveNodeExe()
         {
             string onPath = FindOnPath("node.exe");
@@ -738,6 +778,19 @@ namespace AllInCodeTray
                     env["MCP_CLIENT_TOKEN"] = _cfg.McpClientToken;
                 }
                 env["LOCAL_SERENA_URL"] = string.Format("http://127.0.0.1:{0}/mcp", _cfg.SerenaPort);
+                env["NODE_USE_ENV_PROXY"] = "1";
+                env["NO_PROXY"] = "127.0.0.1,localhost,::1";
+                if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("HTTPS_PROXY")) &&
+                    string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("https_proxy")))
+                {
+                    string sysProxy = DetectWindowsSystemProxy();
+                    if (!string.IsNullOrWhiteSpace(sysProxy))
+                    {
+                        env["HTTPS_PROXY"] = sysProxy;
+                        env["HTTP_PROXY"] = sysProxy;
+                        LogEvent("Detected Windows System Proxy for Bridge: " + sysProxy);
+                    }
+                }
                 _services.Add(LaunchHiddenService(
                     "Bridge",
                     ResolveNodeExe(),

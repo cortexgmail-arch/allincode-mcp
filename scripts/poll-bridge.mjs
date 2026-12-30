@@ -11,17 +11,32 @@
  *   - Deduplicated session init and bounded timeouts (< Gateway's 15s timeout)
  */
 
+import { gzipSync } from "node:zlib";
+
 const GATEWAY_BASE = (process.env.GATEWAY_URL || "").replace(/\/+$/, "");
 const DEDICATED_BRIDGE_TOKEN = (process.env.NODE_BRIDGE_TOKEN || "").trim();
 const LEGACY_CLIENT_TOKEN = (process.env.MCP_CLIENT_TOKEN || "").trim();
 const BRIDGE_TOKEN = DEDICATED_BRIDGE_TOKEN || LEGACY_CLIENT_TOKEN;
 const LOCAL_PROXY_AUTH_TOKEN = (process.env.LOCAL_PROXY_AUTH_TOKEN || "").trim();
 const POLL_WORKERS = Number.parseInt(process.env.POLL_WORKERS || "4", 10) || 4;
-const WAIT_MS = Number.parseInt(process.env.POLL_WAIT_MS || "20000", 10) || 20000;
+const WAIT_MS = Number.parseInt(process.env.POLL_WAIT_MS || "12000", 10) || 12000;
 const LOCAL_TIMEOUT_MS = Number.parseInt(process.env.POLL_LOCAL_TIMEOUT_MS || "12000", 10) || 12000;
-const REPLY_TIMEOUT_MS = 10_000;
+const REPLY_TIMEOUT_MS = 12_000;
 const READINESS_INTERVAL_MS = 3_000;
 const STATELESS_SESSION = "__stateless__";
+
+function formatError(err) {
+  if (!err) return "unknown error";
+  const msg = err?.message || String(err);
+  const cause = err?.cause;
+  if (cause) {
+    const code = cause.code || cause.errno || "";
+    const cmsg = cause.message || "";
+    const detail = [code, cmsg].filter(Boolean).join(" ");
+    if (detail && detail !== msg) return `${msg} (${detail})`;
+  }
+  return msg;
+}
 
 if (!GATEWAY_BASE || !BRIDGE_TOKEN) {
   console.error("Missing GATEWAY_URL or NODE_BRIDGE_TOKEN (or legacy MCP_CLIENT_TOKEN) env var.");
@@ -272,35 +287,42 @@ async function forwardToLocal(job) {
 }
 
 async function submitReplyWithRetry(reqId, result) {
-  const payload = JSON.stringify({
+  const payloadStr = JSON.stringify({
     req_id: reqId,
     status: result.status,
     headers: result.headers,
     body: result.body
   });
+  const useGzip = payloadStr.length >= 1024;
+  const bodyToSend = useGzip ? gzipSync(Buffer.from(payloadStr, "utf8")) : payloadStr;
+  const retryDelays = [250, 500, 1000, 1500];
 
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
     try {
+      const headers = {
+        authorization: `Bearer ${BRIDGE_TOKEN}`,
+        "content-type": "application/json"
+      };
+      if (useGzip) {
+        headers["content-encoding"] = "gzip";
+      }
       const resp = await fetch(`${GATEWAY_BASE}/node-poll/reply`, {
         method: "POST",
         signal: AbortSignal.timeout(REPLY_TIMEOUT_MS),
-        headers: {
-          authorization: `Bearer ${BRIDGE_TOKEN}`,
-          "content-type": "application/json"
-        },
-        body: payload
+        headers,
+        body: bodyToSend
       });
       if (resp.ok || (resp.status >= 400 && resp.status < 500)) {
         return;
       }
-      if (attempt === 0) {
-        await new Promise((r) => setTimeout(r, 250));
+      if (attempt < retryDelays.length) {
+        await new Promise((r) => setTimeout(r, retryDelays[attempt]));
       }
     } catch (err) {
-      if (attempt === 0) {
-        await new Promise((r) => setTimeout(r, 250));
+      if (attempt < retryDelays.length) {
+        await new Promise((r) => setTimeout(r, retryDelays[attempt]));
       } else {
-        console.error(`[allincode-poll-bridge] reply failed for ${reqId}:`, err?.message || err);
+        console.error(`[allincode-poll-bridge] reply failed for ${reqId}: ${formatError(err)}`);
       }
     }
   }
@@ -422,7 +444,7 @@ async function pollLoop(workerId) {
 
       await submitReplyWithRetry(job.req_id, result);
     } catch (err) {
-      console.error(`[poller-${workerId}] loop error:`, err?.message || err);
+      console.error(`[poller-${workerId}] loop error: ${formatError(err)}`);
       await new Promise((r) => setTimeout(r, backoffMs));
       backoffMs = Math.min(backoffMs * 2, 8000);
     }
