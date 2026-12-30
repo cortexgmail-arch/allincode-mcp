@@ -48,16 +48,17 @@ Local / VPS Node (127.0.0.1:8788, never 0.0.0.0)
 
 ---
 
-## Quick Start (3 Steps)
+## Quick Start (4 Steps)
 
-### 1. Clone
+### 1. Clone (or Download Release)
+Clone the repository (or download and extract the Source Code zip/tar.gz from [Releases](https://github.com/cortexgmail-arch/allincode-mcp/releases)):
 ```bash
 git clone https://github.com/cortexgmail-arch/allincode-mcp.git
 cd allincode-mcp
 ```
 
 ### 2. One-Command Local Install
-Installs npm dependencies, builds in dependency order (`shared → node-core → gateway`), downloads & SHA-256 verifies all companion binaries (`cloudflared`, `mcp-proxy`, `codebase-memory-mcp`, `ast-grep`, `rg`, `uv`), generates a random `LOCAL_PROXY_AUTH_TOKEN` for `configs/mcp-proxy.local.json`, installs Serena LSP by default, and compiles the native Windows System Tray supervisor (`tools/bin/AllInCodeTray.exe` + `AllInCode MCP Tray.lnk`):
+Installs npm dependencies, builds in dependency order (`shared → node-core → gateway`), downloads & SHA-256 verifies all companion binaries (`cloudflared`, `mcp-proxy`, `codebase-memory-mcp`, `ast-grep`, `rg`, `uv`), generates a random `LOCAL_PROXY_AUTH_TOKEN` for `configs/mcp-proxy.local.json`, and installs Serena LSP by default. On Windows, this step also compiles the native System Tray supervisor locally (`tools/bin/AllInCodeTray.exe` + Desktop shortcut `AllInCode MCP Tray.lnk` — not pre-bundled in Git):
 
 **Windows (PowerShell 5.1):**
 ```powershell
@@ -65,23 +66,27 @@ Installs npm dependencies, builds in dependency order (`shared → node-core →
 # Optional: skip Serena LSP
 # .\scripts\install.ps1 -SkipSerena
 ```
-**Linux / macOS:**
+**Linux / macOS (Bash):**
 ```bash
 ./scripts/install.sh
 # Optional: ./scripts/install.sh --skip-serena
 ```
 
-### 3. One-Command Cloudflare Deploy
-Supports `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` (env or masked prompt) **or** browser OAuth (`npx wrangler login`). Automatically generates random `MASTER_KEY`, `MCP_CLIENT_TOKEN`, `ADMIN_SECRET_PATH`, and `ADMIN_PASSWORD`, deploys `GatewayStateDO` SQLite (zero KV), and prints your URLs once:
+### 3. One-Command Cloudflare Deploy (Auto-Generates All Secrets)
+Supports `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` (env or masked prompt) **or** browser OAuth (`npx wrangler login`). Automatically generates random `MASTER_KEY`, `MCP_CLIENT_TOKEN`, `NODE_BRIDGE_TOKEN`, `ADMIN_SECRET_PATH`, and `ADMIN_PASSWORD` (preserving existing secrets on re-deploy unless `-RotateSecrets` / `--rotate-secrets` is passed), deploys `GatewayStateDO` SQLite (zero KV), prints your URLs once, and **automatically populates `configs/tray.local.json`** (gitignored) so you do not need to copy tokens by hand:
 
 **Windows (PowerShell 5.1):**
 ```powershell
 .\scripts\deploy-cloudflare.ps1
 ```
-**Linux / macOS:**
+**Linux / macOS (Bash):**
 ```bash
 ./scripts/deploy-cloudflare.sh
 ```
+
+### 4. Start Your Local Node & Open Admin UI
+- **Windows:** Double-click the **`AllInCode MCP Tray`** shortcut on your Desktop (or run `.\tools\bin\AllInCodeTray.exe`). It launches `mcp-proxy`, Serena, and the HTTPS-443 poll bridge silently in the background. Right-click the tray icon and select **Open Admin UI** to manage connectors and connect your AI client.
+- **Linux / macOS:** Start `mcp-proxy` and `scripts/poll-bridge.mjs` (or configure a Cloudflare Tunnel / `systemd` service).
 
 See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for Cloudflare Tunnel setup, Zero Trust Service Tokens, key rotation, and Windows/Linux autostart.
 
