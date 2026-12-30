@@ -108,7 +108,8 @@ if ($DryRun) {
     Write-Host "`n[DRY RUN] Would run inside packages/gateway:"
     Write-Host '  1. node wrangler.js deploy  (auto-provisions GatewayStateDO SQLite; zero KV)'
     Write-Host '  2. node wrangler.js secret put <key>  (stdin without trailing CRLF)'
-    Write-Host '  3. Print MCP URL, /admin URL, and ONLY newly generated credentials ONCE.'
+    Write-Host '  3. Auto-merge gateway_url, admin_url, and bridge tokens into gitignored configs/tray.local.json'
+    Write-Host '  4. Print MCP URL, /admin URL, and ONLY newly generated credentials ONCE.'
     exit 0
 }
 
@@ -211,6 +212,48 @@ try {
         $generated[$key] = $val
         Write-Host "  [OK]   Secret uploaded: $key"
     }
+
+    # Auto-populate gitignored configs/tray.local.json so AllInCodeTray.exe works out of the box
+    $trayLocalPath = Join-Path $RepoRoot 'configs\tray.local.json'
+    $trayCfg = [ordered]@{
+        gateway_url            = ''
+        admin_url              = ''
+        mcp_client_token       = ''
+        node_bridge_token      = ''
+        local_proxy_auth_token = ''
+        serena_port            = 8791
+        enable_serena          = $true
+        enable_bridge          = $true
+    }
+    if (Test-Path -LiteralPath $trayLocalPath) {
+        try {
+            $existingTray = Get-Content -LiteralPath $trayLocalPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            foreach ($prop in $existingTray.PSObject.Properties) {
+                $trayCfg[$prop.Name] = $prop.Value
+            }
+        } catch {
+            Write-Warning "Could not parse existing '$trayLocalPath'; recreating with defaults."
+        }
+    }
+    if ($workerUrl -and $workerUrl -notmatch '<your-worker>') {
+        $trayCfg['gateway_url'] = $workerUrl
+        if ($generated.Contains('ADMIN_SECRET_PATH')) {
+            $trayCfg['admin_url'] = "${workerUrl}/$($generated['ADMIN_SECRET_PATH'])/admin"
+        }
+    }
+    if ($generated.Contains('MCP_CLIENT_TOKEN')) {
+        $trayCfg['mcp_client_token'] = $generated['MCP_CLIENT_TOKEN']
+    }
+    if ($generated.Contains('NODE_BRIDGE_TOKEN')) {
+        $trayCfg['node_bridge_token'] = $generated['NODE_BRIDGE_TOKEN']
+    }
+    $trayDir = Split-Path -Parent $trayLocalPath
+    if (-not (Test-Path -LiteralPath $trayDir)) {
+        New-Item -ItemType Directory -Path $trayDir -Force | Out-Null
+    }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($trayLocalPath, ($trayCfg | ConvertTo-Json -Depth 4) + "`n", $utf8NoBom)
+    Write-Host "  [OK]   Updated local tray config: configs/tray.local.json (gitignored)"
 
     Write-Host "`n================================================================"
     Write-Host 'DEPLOYMENT COMPLETE:'
