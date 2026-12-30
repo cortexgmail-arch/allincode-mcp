@@ -7,6 +7,7 @@ import {
   JobManager,
   MAX_JOB_LOG_BYTES,
   buildJobArgsHashInput,
+  normalizeJobOutputChunk,
   parseNodeTestErrors,
   safeUtf8SliceLength,
   stripAnsi,
@@ -210,6 +211,39 @@ describe("JobManager (job_run, job_logs, job_stop)", () => {
       manager.stopJob(j2.job_id),
       manager.stopJob(j3.job_id)
     ]);
+  }, 15_000);
+
+  it("normalizes UTF-16LE process output (e.g. wsl.exe) to clean UTF-8 without null bytes", async () => {
+    // 1. BOM-less UTF-16LE (wsl.exe style)
+    const wslRaw = Buffer.from("Usage: wsl.exe [Argument]\r\n", "utf16le");
+    expect(wslRaw.includes(0x00)).toBe(true);
+    const wslNormalized = normalizeJobOutputChunk(wslRaw).toString("utf8");
+    expect(wslNormalized).toBe("Usage: wsl.exe [Argument]\r\n");
+    expect(wslNormalized).not.toContain("\u0000");
+
+    // 2. UTF-16LE with BOM (FF FE)
+    const bomRaw = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("سلام WSL\n", "utf16le")]);
+    expect(normalizeJobOutputChunk(bomRaw).toString("utf8")).toBe("سلام WSL\n");
+
+    // 3. Regular UTF-8 (ASCII + emoji + Persian) is returned untouched
+    const utf8Raw = Buffer.from("hello سلام 😀\n", "utf8");
+    expect(normalizeJobOutputChunk(utf8Raw)).toBe(utf8Raw);
+
+    // 4. End-to-end JobManager run emitting raw UTF-16LE stdout
+    const nodeCmd = `node -e "process.stdout.write(Buffer.from('Usage: wsl.exe --install\\r\\n', 'utf16le'))"`;
+    const res = await manager.runJob(tmpRoot, {
+      command: nodeCmd,
+      project_dir: ".",
+      wait_seconds: 10,
+      request_id: "job-utf16le-1"
+    });
+    expect(res.status).toBe("completed");
+    expect(res.output).toContain("Usage: wsl.exe --install");
+    expect(res.output).not.toContain("\u0000");
+
+    const logs = manager.readLogs({ job_id: res.job_id, offset: 0, limit_kb: 4 });
+    expect(logs.chunk).toContain("Usage: wsl.exe --install");
+    expect(logs.chunk).not.toContain("\u0000");
   }, 15_000);
 });
 

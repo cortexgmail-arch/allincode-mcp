@@ -257,6 +257,86 @@ function killProcessTreeSync(child: ChildProcess | null, pid: number | null): vo
 }
 
 /**
+ * Detects UTF-16LE encoded process output (common with native Windows CLI tools
+ * such as `wsl.exe`) and converts it to UTF-8 so job logs never contain `\u0000`
+ * null-byte artifacts. Pure UTF-8 chunks take an O(n) zero-copy fast path.
+ */
+function isLikelyUtf16Le(buf: Buffer): boolean {
+  if (buf.byteLength < 2) {
+    return false;
+  }
+  // Explicit UTF-16LE BOM (FF FE)
+  if (buf[0] === 0xff && buf[1] === 0xfe) {
+    return true;
+  }
+  // Single UTF-16LE ASCII/whitespace code unit flush (e.g. "\r\0" or "\n\0")
+  if (buf.byteLength === 2) {
+    const lo = buf[0]!;
+    const hi = buf[1]!;
+    return hi === 0x00 && (lo === 0x09 || lo === 0x0a || lo === 0x0d || (lo >= 0x20 && lo <= 0x7e));
+  }
+  if (buf.byteLength < 4) {
+    return false;
+  }
+  const sampleLen = Math.min(buf.byteLength, 512) & ~1;
+  const pairs = sampleLen / 2;
+  let oddZeros = 0;
+  let evenZeros = 0;
+  for (let i = 0; i < sampleLen; i += 2) {
+    if (buf[i] === 0x00) evenZeros++;
+    if (buf[i + 1] === 0x00) oddZeros++;
+  }
+  return oddZeros / pairs >= 0.4 && evenZeros / pairs <= 0.1;
+}
+
+export function normalizeJobOutputChunk(chunk: Buffer): Buffer {
+  if (chunk.byteLength < 2 || chunk.indexOf(0x00) === -1) {
+    return chunk;
+  }
+  if (!isLikelyUtf16Le(chunk)) {
+    return chunk;
+  }
+  const startOffset = chunk[0] === 0xff && chunk[1] === 0xfe ? 2 : 0;
+  const usableLen = (chunk.byteLength - startOffset) & ~1;
+  if (usableLen <= 0) {
+    return Buffer.alloc(0);
+  }
+  const decoded = chunk
+    .subarray(startOffset, startOffset + usableLen)
+    .toString("utf16le")
+    .replace(/^\uFEFF/, "");
+  return Buffer.from(decoded, "utf8");
+}
+
+function createStreamChunkNormalizer(): (chunk: Buffer) => Buffer {
+  let pendingByte: Buffer | null = null;
+  return (raw: Buffer): Buffer => {
+    const buf = pendingByte ? Buffer.concat([pendingByte, raw]) : raw;
+    pendingByte = null;
+    if (buf.byteLength < 2 || buf.indexOf(0x00) === -1) {
+      return buf;
+    }
+    if (!isLikelyUtf16Le(buf)) {
+      return buf;
+    }
+    const startOffset = buf[0] === 0xff && buf[1] === 0xfe ? 2 : 0;
+    const bodyLen = buf.byteLength - startOffset;
+    if (bodyLen % 2 === 1) {
+      pendingByte = Buffer.from([buf[buf.byteLength - 1]!]);
+    }
+    const usableLen = bodyLen & ~1;
+    if (usableLen <= 0) {
+      return Buffer.alloc(0);
+    }
+    const decoded = buf
+      .subarray(startOffset, startOffset + usableLen)
+      .toString("utf16le")
+      .replace(/^\uFEFF/, "");
+    return Buffer.from(decoded, "utf8");
+  };
+}
+
+/**
  * Slices a buffer without splitting a trailing multi-byte UTF-8 sequence
  * when more bytes remain to be read.
  */
@@ -455,11 +535,15 @@ export class JobManager {
       }
     };
 
+    const normalizeStdout = createStreamChunkNormalizer();
+    const normalizeStderr = createStreamChunkNormalizer();
     child.stdout?.on("data", (data: Buffer | string) => {
-      appendChunk(Buffer.isBuffer(data) ? data : Buffer.from(data, "utf8"));
+      const raw = Buffer.isBuffer(data) ? data : Buffer.from(data, "utf8");
+      appendChunk(normalizeStdout(raw));
     });
     child.stderr?.on("data", (data: Buffer | string) => {
-      appendChunk(Buffer.isBuffer(data) ? data : Buffer.from(data, "utf8"));
+      const raw = Buffer.isBuffer(data) ? data : Buffer.from(data, "utf8");
+      appendChunk(normalizeStderr(raw));
     });
 
     const finalize = (exitCode: number | null): void => {
