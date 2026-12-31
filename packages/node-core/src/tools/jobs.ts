@@ -497,6 +497,10 @@ export class JobManager {
     let containerName: string | undefined;
     if (input.runtime === "docker") {
       dockerBackend = await detectDockerBackend({ forceRefreshIfFailed: true, wslTimeoutMs: 15_000 });
+      if (!dockerBackend.available && dockerBackend.wslTimedOut) {
+        // First probe wakes a cold/idle WSL2 VM; retry once immediately so the warm VM responds.
+        dockerBackend = await detectDockerBackend({ forceRefreshIfFailed: true, wslTimeoutMs: 15_000 });
+      }
       if (!dockerBackend.available) {
         throw new GatewayError(
           ERROR_CODES.INVALID_PARAMS,

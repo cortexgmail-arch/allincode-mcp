@@ -12,6 +12,7 @@ import {
   createNodeCoreContext,
   createNodeCoreServer
 } from "./server.js";
+import { detectDockerBackend } from "./runtime/env-detect.js";
 import { JobManager } from "./tools/jobs.js";
 
 export { NODE_CORE_VERSION, createNodeCoreContext, createNodeCoreServer };
@@ -88,6 +89,10 @@ async function startStdioServer(): Promise<void> {
   const server = createNodeCoreServer(ctx, jobManager);
   const transport = new StdioServerTransport();
   await server.connect(transport);
+
+  // Non-blocking background Docker/WSL2 warm-up so cold WSL2 boots before the first
+  // node_status or job_run(runtime="docker") arrives.
+  void detectDockerBackend({ wslTimeoutMs: 25_000 }).catch(() => {});
 }
 
 if (isMainModule()) {
