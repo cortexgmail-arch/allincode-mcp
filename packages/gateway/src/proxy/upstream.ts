@@ -250,7 +250,26 @@ export async function decryptConnectorHeaders(
     return cached.headers;
   }
 
-  const { plaintext } = await decryptEnvelope(connector.encrypted_auth_json, keyring);
+  let plaintext: string;
+  try {
+    const decrypted = await decryptEnvelope(connector.encrypted_auth_json, keyring);
+    plaintext = decrypted.plaintext;
+  } catch (err) {
+    // Outbound poll:// bridge connectors authenticate via NODE_BRIDGE_TOKEN and store empty
+    // headers ({}). Falling back to {} prevents HTTP 500 across all local tools if MASTER_KEY
+    // is rotated (e.g. via deploy-cloudflare.ps1 -RotateSecrets) without PREVIOUS_MASTER_KEY.
+    if (isPollEndpointUrl(connector.endpoint_url)) {
+      const emptyHeaders: Record<string, string> = {};
+      cache.set(connector.id, {
+        headers: emptyHeaders,
+        keyVersion: connector.key_version,
+        updatedAt: connector.updated_at
+      });
+      return emptyHeaders;
+    }
+    throw err;
+  }
+
   const parsed = EncryptedAuthPayloadSchema.safeParse(JSON.parse(plaintext));
   if (!parsed.success) {
     throw new Error("Decrypted connector auth payload does not match expected schema.");

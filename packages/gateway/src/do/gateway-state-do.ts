@@ -53,6 +53,7 @@ export class GatewayStateDO implements DurableObject {
   private readonly jobOwners = new Map<string, string>();
   private readonly autoProbingConnectors = new Set<string>();
   private readonly autoProbeLastAttempt = new Map<string, number>();
+  private readonly bootProbedConnectors = new Set<string>();
   private cachedTools: readonly McpTool[] | null = null;
   private mergedToolsCache: MergedToolsIndex | null = null;
   private readonly env: Env;
@@ -189,7 +190,7 @@ export class GatewayStateDO implements DurableObject {
       const ch = c.endpoint_url.slice("poll://".length).replace(/\/+$/, "");
       if (!channelSet.has(ch)) return false;
       const cached = parseCachedCatalog(c.cached_tools_json);
-      if (cached.tools.length > 0) return false;
+      if (cached.tools.length > 0 && this.bootProbedConnectors.has(c.id)) return false;
       if (this.autoProbingConnectors.has(c.id)) return false;
       const lastTry = this.autoProbeLastAttempt.get(c.id) ?? 0;
       return now - lastTry >= 10_000;
@@ -213,6 +214,7 @@ export class GatewayStateDO implements DurableObject {
           try {
             const probeRes = await probeConnector(connector, {}, allowLoopbackDev);
             if (probeRes.ok && probeRes.catalog && probeRes.catalog.tools.length > 0) {
+              this.bootProbedConnectors.add(connector.id);
               this.store.updateConnector(connector.id, {
                 cached_tools_json: JSON.stringify(probeRes.catalog),
                 last_seen_at: this.store.now(),
