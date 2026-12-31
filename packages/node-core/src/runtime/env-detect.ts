@@ -201,6 +201,7 @@ export interface DockerBackend {
   mode: "native" | "wsl" | "none";
   wslDistro?: string;
   wslSudo?: boolean;
+  wslTimedOut?: boolean;
 }
 
 async function discoverWslDistros(): Promise<string[]> {
@@ -348,16 +349,25 @@ async function detectDockerBackendUncached(): Promise<DockerBackend> {
     }).then(() => ({ available: true, mode: "native" as const }))
   ];
 
+  let wslTimedOut = false;
   // On Windows, probe discovered WSL2 distros sequentially (direct first, sudo -n only on
-  // permission error) with a 12s timeout to handle cold WSL2 startup without doubling load.
+  // permission error) with an 8s timeout to handle cold WSL2 startup without doubling load.
   for (const distro of distros.slice(0, 3)) {
-    probes.push(probeWslDistroDocker(distro, controller.signal));
+    probes.push(
+      probeWslDistroDocker(distro, controller.signal).catch((err) => {
+        const e = err as { killed?: boolean; code?: string | number; signal?: string };
+        if (e?.killed || e?.signal === "SIGTERM" || e?.code === "ETIMEDOUT") {
+          wslTimedOut = true;
+        }
+        throw err;
+      })
+    );
   }
 
   try {
     return await Promise.any(probes);
   } catch {
-    return { available: false, mode: "none" };
+    return { available: false, mode: "none", ...(wslTimedOut ? { wslTimedOut: true } : {}) };
   } finally {
     controller.abort();
   }
@@ -417,6 +427,10 @@ export async function detectHostCapabilities(workspaceRoot: string): Promise<Hos
       dockerBackend.mode === "wsl"
         ? `Docker Engine ready via WSL2 (${dockerBackend.wslDistro ?? "default"})`
         : "Docker Engine ready";
+  } else if (dockerBackend.wslTimedOut) {
+    dockerStatus = "daemon_stopped";
+    dockerDetail =
+      "WSL2 Docker probe timed out (WSL2 may be warming up or the docker service is stopped). Retry in a few seconds or start the WSL2 docker service.";
   } else {
     const wslDistros = process.platform === "win32" ? await discoverWslDistros() : [];
     if (await isDockerInstalledOnHost(wslDistros)) {
