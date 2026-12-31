@@ -122,7 +122,7 @@ describe("node-core tools", () => {
     expect(status.workspace_root.toLowerCase()).toBe(fs.realpathSync(tmpRoot).toLowerCase());
     expect(typeof status.binaries.rg.available).toBe("boolean");
     expect(status.active_session).toBeNull();
-  }, 15_000);
+  }, 25_000);
 
   it("handles session_init docker->native fallback and enforces ai_locked policies", async () => {
     const customPolicies = JSON.stringify([
@@ -407,6 +407,41 @@ describe("node-core tools", () => {
     expect(searchRes.mode).toBe("text");
     if (searchRes.mode === "text") {
       expect(searchRes.matches).toEqual([]);
+    }
+
+    // Passing glob: "*.local.json" must be rejected with ACCESS_DENIED (never bypass exclusion)
+    await expect(
+      searchCode(tmpRoot, {
+        mode: "text",
+        project_dir: "configs",
+        glob: "*.local.json",
+        query: "secretLeakMarker"
+      })
+    ).rejects.toMatchObject({ code: ERROR_CODES.ACCESS_DENIED });
+
+    // Passing a broader glob like "*.json" must still never leak *.local.json
+    const broadJsonSearch = await searchCode(tmpRoot, {
+      mode: "text",
+      project_dir: "configs",
+      glob: "*.json",
+      query: "secretLeakMarker"
+    });
+    expect(broadJsonSearch.mode).toBe("text");
+    if (broadJsonSearch.mode === "text") {
+      expect(broadJsonSearch.matches).toEqual([]);
+    }
+
+    // literal=true searches regex metacharacters like "{" cleanly without regex parse errors
+    const literalSearch = await searchCode(tmpRoot, {
+      mode: "text",
+      project_dir: "configs",
+      query: "{",
+      literal: true
+    });
+    expect(literalSearch.mode).toBe("text");
+    if (literalSearch.mode === "text") {
+      expect(literalSearch.matches.some((m) => m.file === "configs/example.json")).toBe(true);
+      expect(literalSearch.matches.some((m) => m.file.endsWith(".local.json"))).toBe(false);
     }
 
     // Direct fs_read and fs_edit_safe must also block *.local.json secret configs

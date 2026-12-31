@@ -30,7 +30,50 @@ export interface SearchCodeInput {
   lang?: string;
   project_dir?: string;
   glob?: string;
+  literal?: boolean;
   max_results?: number;
+}
+
+const SECURITY_EXCLUDE_GLOBS = [
+  "!.git/**",
+  "!node_modules/**",
+  "!dist/**",
+  "!.wrangler/**",
+  "!logs/**",
+  "!.serena/**",
+  "!*.local.json",
+  "!**/*.local.json"
+] as const;
+
+function isProtectedSecretPath(relPosixPath: string): boolean {
+  const normalized = relPosixPath.replace(/\\/g, "/").replace(/^\/+/, "").toLowerCase();
+  const base = path.posix.basename(normalized);
+  if (base.endsWith(".local.json")) {
+    return true;
+  }
+  if (
+    normalized === "logs" ||
+    normalized.startsWith("logs/") ||
+    normalized === ".serena" ||
+    normalized.startsWith(".serena/")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function assertSafeSearchGlob(rawGlob?: string): string | null {
+  if (!rawGlob || rawGlob.trim().length === 0) {
+    return null;
+  }
+  const trimmed = rawGlob.trim();
+  if (trimmed.toLowerCase().includes(".local.json")) {
+    throw new GatewayError(
+      ERROR_CODES.ACCESS_DENIED,
+      `Search glob '${trimmed}' targets protected *.local.json secret configs and is blocked for security.`
+    );
+  }
+  return trimmed;
 }
 
 export type SearchCodeResult =
@@ -82,35 +125,28 @@ export async function searchCode(
       ? resolvedTarget.toLowerCase() === resolvedRoot.toLowerCase()
       : resolvedTarget === resolvedRoot;
 
+  const safeUserGlob = assertSafeSearchGlob(input.glob);
+
   if (mode === "text") {
     const query = input.query ?? input.pattern ?? "";
     if (query.trim().length === 0) {
       throw new GatewayError(ERROR_CODES.INVALID_PARAMS, "mode 'text' requires a non-empty 'query'.");
     }
 
-    const args = [
-      "--json",
-      "--no-heading",
-      "--glob",
-      "!.git/**",
-      "--glob",
-      "!node_modules/**",
-      "--glob",
-      "!dist/**",
-      "--glob",
-      "!.wrangler/**",
-      "--glob",
-      "!logs/**",
-      "--glob",
-      "!.serena/**",
-      "--glob",
-      "!*.local.json"
-    ];
+    // Place user glob BEFORE security exclusion globs so ripgrep always enforces
+    // secret/system exclusions last (later --glob rules override earlier ones in rg).
+    const args = ["--json", "--no-heading"];
+    if (input.literal) {
+      args.push("--fixed-strings");
+    }
+    if (safeUserGlob) {
+      args.push("--glob", safeUserGlob);
+    }
+    for (const excl of SECURITY_EXCLUDE_GLOBS) {
+      args.push("--glob", excl);
+    }
     if (isSearchingRoot) {
       args.push("--glob", "!/tools/**");
-    }
-    if (input.glob && input.glob.trim().length > 0) {
-      args.push("--glob", input.glob.trim());
     }
     args.push("--", query, targetDir);
 
@@ -133,9 +169,12 @@ export async function searchCode(
         execErr.stderr?.trim() ||
         execErr.message?.trim() ||
         `exit code ${execErr.code ?? "unknown"}`;
+      const hint = /regex parse error/i.test(detail)
+        ? " (Tip: pass literal=true for plain substring search or escape regex metacharacters.)"
+        : "";
       throw new GatewayError(
         ERROR_CODES.INVALID_PARAMS,
-        `ripgrep search failed: ${detail}`
+        `ripgrep search failed: ${detail}${hint}`
       );
     }
 
@@ -160,13 +199,17 @@ export async function searchCode(
       if (parsed.type !== "match" || !parsed.data?.path?.text) {
         continue;
       }
+      const relFile = normalizeMatchPath(workspaceRoot, parsed.data.path.text);
+      if (isProtectedSecretPath(relFile)) {
+        continue;
+      }
       if (matches.length >= maxResults) {
         truncated = true;
         break;
       }
       const startCol = parsed.data.submatches?.[0]?.start ?? 0;
       matches.push({
-        file: normalizeMatchPath(workspaceRoot, parsed.data.path.text),
+        file: relFile,
         line: parsed.data.line_number ?? 1,
         column: startCol + 1,
         text: truncateSnippet(parsed.data.lines?.text ?? "")
@@ -188,8 +231,11 @@ export async function searchCode(
 
   const exe = resolveAstGrepExecutable(workspaceRoot);
   const args = ["run", "--pattern", pattern, "--lang", lang, "--json=compact"];
-  if (input.glob && input.glob.trim().length > 0) {
-    args.push("--globs", input.glob.trim());
+  if (safeUserGlob) {
+    args.push("--globs", safeUserGlob);
+  }
+  for (const excl of SECURITY_EXCLUDE_GLOBS) {
+    args.push("--globs", excl);
   }
   if (isSearchingRoot) {
     args.push("--globs", "!tools/**");
@@ -248,6 +294,9 @@ export async function searchCode(
     if (!item.file) continue;
     // When searching root, filter out matches strictly inside root /tools/ without hiding nested src/tools/
     const rel = normalizeMatchPath(workspaceRoot, item.file);
+    if (isProtectedSecretPath(rel)) {
+      continue;
+    }
     if (isSearchingRoot && (rel === "tools" || rel.startsWith("tools/"))) {
       continue;
     }

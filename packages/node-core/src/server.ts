@@ -249,7 +249,7 @@ export function createNodeCoreServer(
     {
       title: "Search Code",
       description:
-        "Search live workspace files inside WORKSPACE_ROOT using ripgrep ('text' mode, default) or ast-grep ('ast' mode with pattern + lang). AST patterns must match a single AST node (e.g. 'export function $NAME($$$)'). Returns compact structured matches with 1-based line numbers.",
+        "Search live workspace files inside WORKSPACE_ROOT using ripgrep ('text' mode, default; pass literal=true for fixed-string non-regex search) or ast-grep ('ast' mode with pattern + lang). AST patterns must match a complete AST node (e.g. 'export function $NAME($$$) { $$$ }'). Blocks *.local.json secret configs and returns compact structured matches with 1-based line numbers.",
       inputSchema: {
         mode: z.enum(["text", "ast"]).default("text"),
         query: z.string().max(1024).optional(),
@@ -257,6 +257,7 @@ export function createNodeCoreServer(
         lang: z.string().max(64).optional(),
         project_dir: z.string().max(512).optional(),
         glob: z.string().max(256).optional(),
+        literal: z.boolean().optional(),
         max_results: z.number().int().min(1).max(200).optional()
       },
       annotations: {

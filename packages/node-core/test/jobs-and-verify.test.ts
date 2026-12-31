@@ -225,11 +225,21 @@ describe("JobManager (job_run, job_logs, job_stop)", () => {
     const bomRaw = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("سلام WSL\n", "utf16le")]);
     expect(normalizeJobOutputChunk(bomRaw).toString("utf8")).toBe("سلام WSL\n");
 
-    // 3. Regular UTF-8 (ASCII + emoji + Persian) is returned untouched
+    // 3. Mixed ASCII + embedded UTF-16LE fragments (e.g. PowerShell interpolating wsl.exe)
+    const mixedRaw = Buffer.concat([
+      Buffer.from("wsl -l -q -> [", "utf8"),
+      Buffer.from("Ubuntu", "utf16le"),
+      Buffer.from("]\r\n", "utf8")
+    ]);
+    const mixedNormalized = normalizeJobOutputChunk(mixedRaw).toString("utf8");
+    expect(mixedNormalized).toBe("wsl -l -q -> [Ubuntu]\r\n");
+    expect(mixedNormalized).not.toContain("\u0000");
+
+    // 4. Regular UTF-8 (ASCII + emoji + Persian) is returned untouched
     const utf8Raw = Buffer.from("hello سلام 😀\n", "utf8");
     expect(normalizeJobOutputChunk(utf8Raw)).toBe(utf8Raw);
 
-    // 4. End-to-end JobManager run emitting raw UTF-16LE stdout
+    // 5. End-to-end JobManager run emitting raw UTF-16LE stdout + stopJob on finished job
     const nodeCmd = `node -e "process.stdout.write(Buffer.from('Usage: wsl.exe --install\\r\\n', 'utf16le'))"`;
     const res = await manager.runJob(tmpRoot, {
       command: nodeCmd,
@@ -244,6 +254,10 @@ describe("JobManager (job_run, job_logs, job_stop)", () => {
     const logs = manager.readLogs({ job_id: res.job_id, offset: 0, limit_kb: 4 });
     expect(logs.chunk).toContain("Usage: wsl.exe --install");
     expect(logs.chunk).not.toContain("\u0000");
+
+    const stopFinished = await manager.stopJob(res.job_id);
+    expect(stopFinished.stopped).toBe(false);
+    expect(stopFinished.already_finished).toBe(true);
   }, 15_000);
 });
 

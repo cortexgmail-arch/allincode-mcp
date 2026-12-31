@@ -242,7 +242,78 @@ export function resolveDockerExecutable(): string {
   return "docker";
 }
 
-async function isDockerInstalledOnHost(): Promise<boolean> {
+const DOCKER_CACHE_OK_TTL_MS = 60_000;
+const DOCKER_CACHE_FAIL_TTL_MS = 10_000;
+const WSL_DOCKER_PROBE_TIMEOUT_MS = 8_000;
+
+let dockerBackendCache: { backend: DockerBackend; expiresAt: number } | null = null;
+let dockerBackendInFlight: Promise<DockerBackend> | null = null;
+
+export function clearDockerBackendCache(): void {
+  dockerBackendCache = null;
+}
+
+async function probeWslDistroDocker(
+  distro: string,
+  signal: AbortSignal
+): Promise<DockerBackend> {
+  try {
+    await execFileAsync(
+      "wsl.exe",
+      ["-d", distro, "--", "docker", "info", "--format", "{{.ServerVersion}}"],
+      {
+        timeout: WSL_DOCKER_PROBE_TIMEOUT_MS,
+        windowsHide: true,
+        maxBuffer: 64 * 1024,
+        signal
+      }
+    );
+    return { available: true, mode: "wsl", wslDistro: distro };
+  } catch (err) {
+    if (signal.aborted) {
+      throw err;
+    }
+    const errText = `${(err as { stderr?: string })?.stderr ?? ""} ${(err as Error)?.message ?? ""}`;
+    if (!/permission denied|got permission denied|cannot connect/i.test(errText)) {
+      throw err;
+    }
+    // Fall back to non-interactive sudo -n only when direct docker hit a permission/socket error
+    await execFileAsync(
+      "wsl.exe",
+      ["-d", distro, "--", "sudo", "-n", "docker", "info", "--format", "{{.ServerVersion}}"],
+      {
+        timeout: WSL_DOCKER_PROBE_TIMEOUT_MS,
+        windowsHide: true,
+        maxBuffer: 64 * 1024,
+        signal
+      }
+    );
+    return { available: true, mode: "wsl", wslDistro: distro, wslSudo: true };
+  }
+}
+
+async function isDockerInstalledInWsl(distros: string[]): Promise<boolean> {
+  if (process.platform !== "win32" || distros.length === 0) {
+    return false;
+  }
+  const primary = distros[0]!;
+  try {
+    const { stdout } = await execFileAsync(
+      "wsl.exe",
+      ["-d", primary, "--", "which", "docker"],
+      {
+        timeout: 3_000,
+        windowsHide: true,
+        maxBuffer: 16 * 1024
+      }
+    );
+    return stdout.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
+async function isDockerInstalledOnHost(wslDistros: string[] = []): Promise<boolean> {
   if (process.platform === "win32") {
     const programFiles = process.env.ProgramFiles ?? "C:\\Program Files";
     const localAppData = process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local");
@@ -256,10 +327,13 @@ async function isDockerInstalledOnHost(): Promise<boolean> {
     }
   }
   const probe = await probeExecutable(resolveDockerExecutable(), ["--version"], 2000);
-  return probe.available;
+  if (probe.available) {
+    return true;
+  }
+  return isDockerInstalledInWsl(wslDistros);
 }
 
-export async function detectDockerBackend(): Promise<DockerBackend> {
+async function detectDockerBackendUncached(): Promise<DockerBackend> {
   // Discover WSL distros BEFORE spawning the native docker probe so Promise.any()
   // attaches rejection handlers synchronously (avoids unhandled ENOENT rejections).
   const distros = process.platform === "win32" ? await discoverWslDistros() : [];
@@ -267,34 +341,17 @@ export async function detectDockerBackend(): Promise<DockerBackend> {
   const controller = new AbortController();
   const probes: Array<Promise<DockerBackend>> = [
     execFileAsync(dockerExe, ["info", "--format", "{{.ServerVersion}}"], {
-      timeout: 2500,
+      timeout: 3000,
       windowsHide: true,
       maxBuffer: 64 * 1024,
       signal: controller.signal
     }).then(() => ({ available: true, mode: "native" as const }))
   ];
 
-  // On Windows, probe discovered WSL2 distros (direct user + non-interactive `sudo -n`).
-  // Avoid `wsl -u root` because systemd-enabled WSL2 distros can stall 15s+ starting user@0.service.
-  for (const distro of distros.slice(0, 4)) {
-    for (const sudo of [false, true]) {
-      const dockerCmd = sudo
-        ? ["sudo", "-n", "docker", "info", "--format", "{{.ServerVersion}}"]
-        : ["docker", "info", "--format", "{{.ServerVersion}}"];
-      probes.push(
-        execFileAsync("wsl.exe", ["-d", distro, "--", ...dockerCmd], {
-          timeout: 3500,
-          windowsHide: true,
-          maxBuffer: 64 * 1024,
-          signal: controller.signal
-        }).then(() => ({
-          available: true,
-          mode: "wsl" as const,
-          wslDistro: distro,
-          ...(sudo ? { wslSudo: true } : {})
-        }))
-      );
-    }
+  // On Windows, probe discovered WSL2 distros sequentially (direct first, sudo -n only on
+  // permission error) with a 12s timeout to handle cold WSL2 startup without doubling load.
+  for (const distro of distros.slice(0, 3)) {
+    probes.push(probeWslDistroDocker(distro, controller.signal));
   }
 
   try {
@@ -303,6 +360,31 @@ export async function detectDockerBackend(): Promise<DockerBackend> {
     return { available: false, mode: "none" };
   } finally {
     controller.abort();
+  }
+}
+
+export async function detectDockerBackend(): Promise<DockerBackend> {
+  const now = Date.now();
+  if (dockerBackendCache && now < dockerBackendCache.expiresAt) {
+    return dockerBackendCache.backend;
+  }
+  if (dockerBackendInFlight) {
+    return dockerBackendInFlight;
+  }
+  const promise = detectDockerBackendUncached().then((backend) => {
+    dockerBackendCache = {
+      backend,
+      expiresAt: Date.now() + (backend.available ? DOCKER_CACHE_OK_TTL_MS : DOCKER_CACHE_FAIL_TTL_MS)
+    };
+    return backend;
+  });
+  dockerBackendInFlight = promise;
+  try {
+    return await promise;
+  } finally {
+    if (dockerBackendInFlight === promise) {
+      dockerBackendInFlight = null;
+    }
   }
 }
 
@@ -335,13 +417,16 @@ export async function detectHostCapabilities(workspaceRoot: string): Promise<Hos
       dockerBackend.mode === "wsl"
         ? `Docker Engine ready via WSL2 (${dockerBackend.wslDistro ?? "default"})`
         : "Docker Engine ready";
-  } else if (await isDockerInstalledOnHost()) {
-    dockerStatus = "daemon_stopped";
-    dockerDetail =
-      "Docker CLI / Docker Desktop is installed, but the Docker daemon is stopped. Start Docker Desktop (or the docker service) to enable Linux containers.";
   } else {
-    dockerStatus = "not_installed";
-    dockerDetail = "Docker is not installed on this host (native runtime is active).";
+    const wslDistros = process.platform === "win32" ? await discoverWslDistros() : [];
+    if (await isDockerInstalledOnHost(wslDistros)) {
+      dockerStatus = "daemon_stopped";
+      dockerDetail =
+        "Docker CLI / Docker Desktop (or WSL2 Docker) is installed, but the Docker daemon is stopped or timed out. Start Docker Desktop or the WSL2 docker service to enable Linux containers.";
+    } else {
+      dockerStatus = "not_installed";
+      dockerDetail = "Docker is not installed on this host (native runtime is active).";
+    }
   }
 
   return {

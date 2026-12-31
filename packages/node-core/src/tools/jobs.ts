@@ -84,6 +84,7 @@ export interface JobStopResult {
   pid: number | null;
   exit_code: number | null;
   stopped: boolean;
+  already_finished?: boolean;
 }
 
 function canonicalJson(value: unknown): string {
@@ -278,6 +279,13 @@ function isLikelyUtf16Le(buf: Buffer): boolean {
   if (buf.byteLength < 4) {
     return false;
   }
+  // BOM-less UTF-16LE output from native Windows CLI tools (e.g. wsl.exe) starts
+  // with a UTF-16LE code unit (non-zero low byte, zero high byte for ASCII/Latin).
+  // Mixed buffers with an ASCII prefix followed by UTF-16LE fragments will fail this
+  // check and fall through to stripNullBytes().
+  if (buf[0] === 0x00 || buf[1] !== 0x00) {
+    return false;
+  }
   const sampleLen = Math.min(buf.byteLength, 512) & ~1;
   const pairs = sampleLen / 2;
   let oddZeros = 0;
@@ -286,15 +294,32 @@ function isLikelyUtf16Le(buf: Buffer): boolean {
     if (buf[i] === 0x00) evenZeros++;
     if (buf[i + 1] === 0x00) oddZeros++;
   }
-  return oddZeros / pairs >= 0.4 && evenZeros / pairs <= 0.1;
+  return oddZeros / pairs >= 0.75 && evenZeros / pairs <= 0.05;
+}
+
+function stripNullBytes(buf: Buffer): Buffer {
+  if (buf.indexOf(0x00) === -1) {
+    return buf;
+  }
+  const out = Buffer.allocUnsafe(buf.byteLength);
+  let writeIdx = 0;
+  for (let i = 0; i < buf.byteLength; i++) {
+    const b = buf[i]!;
+    if (b !== 0x00) {
+      out[writeIdx++] = b;
+    }
+  }
+  return out.subarray(0, writeIdx);
 }
 
 export function normalizeJobOutputChunk(chunk: Buffer): Buffer {
-  if (chunk.byteLength < 2 || chunk.indexOf(0x00) === -1) {
+  if (chunk.byteLength === 0 || chunk.indexOf(0x00) === -1) {
     return chunk;
   }
   if (!isLikelyUtf16Le(chunk)) {
-    return chunk;
+    // Mixed ASCII + embedded UTF-16LE fragments (e.g. PowerShell interpolating wsl.exe output):
+    // strip stray 0x00 null bytes so job logs never contain \u0000 artifacts.
+    return stripNullBytes(chunk);
   }
   const startOffset = chunk[0] === 0xff && chunk[1] === 0xfe ? 2 : 0;
   const usableLen = (chunk.byteLength - startOffset) & ~1;
@@ -304,7 +329,8 @@ export function normalizeJobOutputChunk(chunk: Buffer): Buffer {
   const decoded = chunk
     .subarray(startOffset, startOffset + usableLen)
     .toString("utf16le")
-    .replace(/^\uFEFF/, "");
+    .replace(/^\uFEFF/, "")
+    .replace(/\u0000/g, "");
   return Buffer.from(decoded, "utf8");
 }
 
@@ -313,11 +339,11 @@ function createStreamChunkNormalizer(): (chunk: Buffer) => Buffer {
   return (raw: Buffer): Buffer => {
     const buf = pendingByte ? Buffer.concat([pendingByte, raw]) : raw;
     pendingByte = null;
-    if (buf.byteLength < 2 || buf.indexOf(0x00) === -1) {
+    if (buf.byteLength === 0 || buf.indexOf(0x00) === -1) {
       return buf;
     }
     if (!isLikelyUtf16Le(buf)) {
-      return buf;
+      return stripNullBytes(buf);
     }
     const startOffset = buf[0] === 0xff && buf[1] === 0xfe ? 2 : 0;
     const bodyLen = buf.byteLength - startOffset;
@@ -331,7 +357,8 @@ function createStreamChunkNormalizer(): (chunk: Buffer) => Buffer {
     const decoded = buf
       .subarray(startOffset, startOffset + usableLen)
       .toString("utf16le")
-      .replace(/^\uFEFF/, "");
+      .replace(/^\uFEFF/, "")
+      .replace(/\u0000/g, "");
     return Buffer.from(decoded, "utf8");
   };
 }
@@ -664,7 +691,8 @@ export class JobManager {
     if (!record) {
       throw new GatewayError(ERROR_CODES.INVALID_PARAMS, `Unknown job_id '${jobId}'.`);
     }
-    if (record.status === "running") {
+    const wasRunning = record.status === "running";
+    if (wasRunning) {
       record.status = "stopped";
       if (record.timeoutTimer) {
         clearTimeout(record.timeoutTimer);
@@ -692,7 +720,8 @@ export class JobManager {
       status: record.status,
       pid: record.pid,
       exit_code: record.exitCode,
-      stopped: true
+      stopped: wasRunning,
+      ...(wasRunning ? {} : { already_finished: true })
     };
   }
 
