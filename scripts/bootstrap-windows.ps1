@@ -75,9 +75,48 @@ function Test-IsDeployed {
     }
 }
 
+function Clear-DeadLoopbackProxy {
+    $existingProxy = if (-not [string]::IsNullOrWhiteSpace($env:HTTPS_PROXY)) { $env:HTTPS_PROXY }
+        elseif (-not [string]::IsNullOrWhiteSpace($env:https_proxy)) { $env:https_proxy }
+        elseif (-not [string]::IsNullOrWhiteSpace($env:HTTP_PROXY)) { $env:HTTP_PROXY }
+        elseif (-not [string]::IsNullOrWhiteSpace($env:http_proxy)) { $env:http_proxy }
+        elseif (-not [string]::IsNullOrWhiteSpace($env:ALL_PROXY)) { $env:ALL_PROXY }
+        elseif (-not [string]::IsNullOrWhiteSpace($env:all_proxy)) { $env:all_proxy }
+        else { '' }
+    if ([string]::IsNullOrWhiteSpace($existingProxy)) { return }
+    $normalized = $existingProxy.Trim()
+    if ($normalized -notmatch '://') { $normalized = "http://$normalized" }
+    try {
+        $uri = [Uri]$normalized
+        $proxyHost = $uri.Host.Trim('[', ']').ToLowerInvariant()
+        if ($proxyHost -ne '127.0.0.1' -and $proxyHost -ne 'localhost' -and $proxyHost -ne '::1') { return }
+        $port = $uri.Port
+        $reachable = $false
+        if ($port -gt 0) {
+            $client = New-Object System.Net.Sockets.TcpClient
+            try {
+                $iar = $client.BeginConnect($proxyHost, $port, $null, $null)
+                if ($iar.AsyncWaitHandle.WaitOne(400, $false)) {
+                    $client.EndConnect($iar)
+                    $reachable = $true
+                }
+            } finally {
+                $client.Close()
+            }
+        }
+        if (-not $reachable) {
+            Write-Host "  [NET] Dead local proxy detected ($existingProxy is not listening); bypassing for this session." -ForegroundColor Yellow
+            foreach ($k in @('HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy','NODE_USE_ENV_PROXY')) {
+                Remove-Item "Env:$k" -ErrorAction SilentlyContinue
+            }
+        }
+    } catch {}
+}
+
 Write-Host '================================================================'
 Write-Host '  AllInCode MCP - One-Click Setup & Launcher (Windows)'
 Write-Host '================================================================'
+Clear-DeadLoopbackProxy
 
 if (-not (Get-Command 'node' -ErrorAction SilentlyContinue) -or -not (Get-Command 'npm' -ErrorAction SilentlyContinue)) {
     Write-Host ''

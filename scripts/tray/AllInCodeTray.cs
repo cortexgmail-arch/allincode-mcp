@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -499,6 +500,48 @@ namespace AllInCodeTray
             }
         }
 
+        private static bool IsProxyReachable(string proxyUrl)
+        {
+            if (string.IsNullOrWhiteSpace(proxyUrl)) return false;
+            string normalized = proxyUrl.Trim();
+            if (!normalized.Contains("://")) normalized = "http://" + normalized;
+            try
+            {
+                Uri uri = new Uri(normalized);
+                string host = uri.Host.Trim('[', ']').ToLowerInvariant();
+                if (host != "127.0.0.1" && host != "localhost" && host != "::1")
+                {
+                    return true;
+                }
+                if (uri.Port <= 0) return false;
+                using (TcpClient client = new TcpClient())
+                {
+                    IAsyncResult ar = client.BeginConnect(host, uri.Port, null, null);
+                    if (ar.AsyncWaitHandle.WaitOne(400, false))
+                    {
+                        client.EndConnect(ar);
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string GetInheritedProxyEnv()
+        {
+            string[] keys = new string[] { "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy" };
+            foreach (string k in keys)
+            {
+                string val = Environment.GetEnvironmentVariable(k);
+                if (!string.IsNullOrWhiteSpace(val)) return val.Trim();
+            }
+            return null;
+        }
+
         private static string ResolveNodeExe()
         {
             string onPath = FindOnPath("node.exe");
@@ -558,6 +601,10 @@ namespace AllInCodeTray
                         if (kv.Value != null)
                         {
                             psi.EnvironmentVariables[kv.Key] = kv.Value;
+                        }
+                        else if (psi.EnvironmentVariables.ContainsKey(kv.Key))
+                        {
+                            psi.EnvironmentVariables.Remove(kv.Key);
                         }
                     }
                 }
@@ -778,17 +825,43 @@ namespace AllInCodeTray
                     env["MCP_CLIENT_TOKEN"] = _cfg.McpClientToken;
                 }
                 env["LOCAL_SERENA_URL"] = string.Format("http://127.0.0.1:{0}/mcp", _cfg.SerenaPort);
-                env["NODE_USE_ENV_PROXY"] = "1";
                 env["NO_PROXY"] = "127.0.0.1,localhost,::1";
-                if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("HTTPS_PROXY")) &&
-                    string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("https_proxy")))
+                string[] proxyKeys = new string[] { "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NODE_USE_ENV_PROXY" };
+                string inheritedProxy = GetInheritedProxyEnv();
+                if (!string.IsNullOrWhiteSpace(inheritedProxy))
+                {
+                    if (IsProxyReachable(inheritedProxy))
+                    {
+                        env["NODE_USE_ENV_PROXY"] = "1";
+                        LogEvent("Using active inherited proxy for Bridge: " + inheritedProxy);
+                    }
+                    else
+                    {
+                        foreach (string pk in proxyKeys) env[pk] = null;
+                        LogEvent("Ignoring dead local proxy (" + inheritedProxy + " is not listening); connecting Bridge directly.");
+                    }
+                }
+                else
                 {
                     string sysProxy = DetectWindowsSystemProxy();
                     if (!string.IsNullOrWhiteSpace(sysProxy))
                     {
-                        env["HTTPS_PROXY"] = sysProxy;
-                        env["HTTP_PROXY"] = sysProxy;
-                        LogEvent("Detected Windows System Proxy for Bridge: " + sysProxy);
+                        if (IsProxyReachable(sysProxy))
+                        {
+                            env["NODE_USE_ENV_PROXY"] = "1";
+                            env["HTTPS_PROXY"] = sysProxy;
+                            env["HTTP_PROXY"] = sysProxy;
+                            LogEvent("Detected active Windows System Proxy for Bridge: " + sysProxy);
+                        }
+                        else
+                        {
+                            foreach (string pk in proxyKeys) env[pk] = null;
+                            LogEvent("Ignoring unreachable Windows System Proxy (" + sysProxy + "); connecting Bridge directly.");
+                        }
+                    }
+                    else
+                    {
+                        env["NODE_USE_ENV_PROXY"] = null;
                     }
                 }
                 _services.Add(LaunchHiddenService(

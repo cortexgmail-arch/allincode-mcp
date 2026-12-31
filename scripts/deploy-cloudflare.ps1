@@ -49,14 +49,62 @@ function ConvertFrom-SecureStringPlain {
     finally { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }
 }
 
+function Test-ProxyReachable {
+    param([string]$ProxyUrl)
+    if ([string]::IsNullOrWhiteSpace($ProxyUrl)) { return $false }
+    $normalized = $ProxyUrl.Trim()
+    if ($normalized -notmatch '://') { $normalized = "http://$normalized" }
+    try {
+        $uri = [Uri]$normalized
+        $proxyHost = $uri.Host.Trim('[', ']').ToLowerInvariant()
+        if ($proxyHost -ne '127.0.0.1' -and $proxyHost -ne 'localhost' -and $proxyHost -ne '::1') {
+            return $true
+        }
+        $port = $uri.Port
+        if ($port -le 0) { return $false }
+        $client = New-Object System.Net.Sockets.TcpClient
+        try {
+            $iar = $client.BeginConnect($proxyHost, $port, $null, $null)
+            if ($iar.AsyncWaitHandle.WaitOne(400, $false)) {
+                $client.EndConnect($iar)
+                return $true
+            }
+            return $false
+        } finally {
+            $client.Close()
+        }
+    } catch {
+        return $false
+    }
+}
+
+function Clear-ProxyEnvVars {
+    foreach ($k in @('HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy','NODE_USE_ENV_PROXY')) {
+        Remove-Item "Env:$k" -ErrorAction SilentlyContinue
+    }
+}
+
 function Enable-WindowsSystemProxyForNode {
-    $env:NODE_USE_ENV_PROXY = '1'
     if ([string]::IsNullOrWhiteSpace($env:NO_PROXY)) {
         $env:NO_PROXY = '127.0.0.1,localhost,::1'
     }
-    if (-not [string]::IsNullOrWhiteSpace($env:HTTPS_PROXY) -or -not [string]::IsNullOrWhiteSpace($env:https_proxy)) {
-        return
+    $existingProxy = if (-not [string]::IsNullOrWhiteSpace($env:HTTPS_PROXY)) { $env:HTTPS_PROXY }
+        elseif (-not [string]::IsNullOrWhiteSpace($env:https_proxy)) { $env:https_proxy }
+        elseif (-not [string]::IsNullOrWhiteSpace($env:HTTP_PROXY)) { $env:HTTP_PROXY }
+        elseif (-not [string]::IsNullOrWhiteSpace($env:http_proxy)) { $env:http_proxy }
+        elseif (-not [string]::IsNullOrWhiteSpace($env:ALL_PROXY)) { $env:ALL_PROXY }
+        elseif (-not [string]::IsNullOrWhiteSpace($env:all_proxy)) { $env:all_proxy }
+        else { '' }
+
+    if (-not [string]::IsNullOrWhiteSpace($existingProxy)) {
+        if (Test-ProxyReachable -ProxyUrl $existingProxy) {
+            $env:NODE_USE_ENV_PROXY = '1'
+            return
+        }
+        Write-Host "  [NET] Dead local proxy detected ($existingProxy is not listening); bypassing proxy for direct connection." -ForegroundColor Yellow
+        Clear-ProxyEnvVars
     }
+
     try {
         $reg = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
         if ($null -eq $reg -or [int]$reg.ProxyEnable -eq 0) { return }
@@ -74,6 +122,11 @@ function Enable-WindowsSystemProxyForNode {
         }
         if ([string]::IsNullOrWhiteSpace($server)) { return }
         if ($server -notmatch '://') { $server = "http://$server" }
+        if (-not (Test-ProxyReachable -ProxyUrl $server)) {
+            Write-Host "  [NET] Ignoring unreachable Windows System Proxy ($server); connecting directly." -ForegroundColor Yellow
+            return
+        }
+        $env:NODE_USE_ENV_PROXY = '1'
         $env:HTTPS_PROXY = $server
         $env:HTTP_PROXY = $server
         Write-Host "  [NET] Using Windows System Proxy for Cloudflare CLI: $server"
