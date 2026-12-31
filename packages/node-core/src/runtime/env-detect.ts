@@ -245,7 +245,7 @@ export function resolveDockerExecutable(): string {
 
 const DOCKER_CACHE_OK_TTL_MS = 300_000;
 const DOCKER_CACHE_FAIL_TTL_MS = 5_000;
-const WSL_DOCKER_PROBE_TIMEOUT_MS = 10_000;
+const WSL_DOCKER_PROBE_TIMEOUT_MS = 15_000;
 
 let dockerBackendCache: { backend: DockerBackend; expiresAt: number } | null = null;
 let dockerBackendInFlight: Promise<DockerBackend> | null = null;
@@ -418,7 +418,10 @@ export async function detectDockerBackend(options?: DetectDockerOptions): Promis
 }
 
 export async function isDockerDaemonAvailable(): Promise<boolean> {
-  const backend = await detectDockerBackend();
+  let backend = await detectDockerBackend({ forceRefreshIfFailed: true, wslTimeoutMs: 15_000 });
+  if (!backend.available && backend.wslTimedOut) {
+    backend = await detectDockerBackend({ forceRefreshIfFailed: true, wslTimeoutMs: 15_000 });
+  }
   return backend.available;
 }
 

@@ -920,5 +920,28 @@ export async function forwardUpstreamToolCall(options: {
   if (cb) {
     cb.recordSuccess(options.connector.id, rpcRes.rttMs);
   }
-  return rpcRes.result as unknown as McpToolCallResult;
+  const rawResult = rpcRes.result as unknown as McpToolCallResult;
+  if (Array.isArray(rawResult.content)) {
+    const normalizedContent = rawResult.content.map((item) => {
+      const rec = item as unknown as {
+        type?: unknown;
+        resource?: { uri?: unknown; mimeType?: unknown; text?: unknown };
+      };
+      if (rec && rec.type === "resource" && rec.resource && typeof rec.resource.text === "string") {
+        // Many MCP clients only surface `type: "text"` blocks and silently drop embedded
+        // `type: "resource"` blocks (e.g. GitHub MCP's `get_file_contents`). Convert text
+        // resources into standard text blocks so file contents are never lost.
+        return {
+          type: "text" as const,
+          text: rec.resource.text
+        };
+      }
+      return item;
+    });
+    return {
+      ...rawResult,
+      content: normalizedContent
+    };
+  }
+  return rawResult;
 }
