@@ -36,10 +36,14 @@ export interface BinaryProbeResult {
   version: string | null;
 }
 
+export type DockerStatus = "ready" | "daemon_stopped" | "not_installed";
+
 export interface HostCapabilities {
   runtimes: {
     native: true;
     docker: boolean;
+    docker_status: DockerStatus;
+    docker_detail: string;
   };
   binaries: {
     rg: BinaryProbeResult;
@@ -227,13 +231,42 @@ async function discoverWslDistros(): Promise<string[]> {
   }
 }
 
+export function resolveDockerExecutable(): string {
+  if (process.platform === "win32") {
+    const programFiles = process.env.ProgramFiles ?? "C:\\Program Files";
+    const stdDocker = path.join(programFiles, "Docker", "Docker", "resources", "bin", "docker.exe");
+    if (fs.existsSync(stdDocker)) {
+      return stdDocker;
+    }
+  }
+  return "docker";
+}
+
+async function isDockerInstalledOnHost(): Promise<boolean> {
+  if (process.platform === "win32") {
+    const programFiles = process.env.ProgramFiles ?? "C:\\Program Files";
+    const localAppData = process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local");
+    const desktopCandidates = [
+      path.join(programFiles, "Docker", "Docker", "Docker Desktop.exe"),
+      path.join(programFiles, "Docker", "Docker", "resources", "bin", "docker.exe"),
+      path.join(localAppData, "Programs", "Docker", "Docker", "Docker Desktop.exe")
+    ];
+    if (desktopCandidates.some((p) => fs.existsSync(p))) {
+      return true;
+    }
+  }
+  const probe = await probeExecutable(resolveDockerExecutable(), ["--version"], 2000);
+  return probe.available;
+}
+
 export async function detectDockerBackend(): Promise<DockerBackend> {
   // Discover WSL distros BEFORE spawning the native docker probe so Promise.any()
   // attaches rejection handlers synchronously (avoids unhandled ENOENT rejections).
   const distros = process.platform === "win32" ? await discoverWslDistros() : [];
+  const dockerExe = resolveDockerExecutable();
   const controller = new AbortController();
   const probes: Array<Promise<DockerBackend>> = [
-    execFileAsync("docker", ["info", "--format", "{{.ServerVersion}}"], {
+    execFileAsync(dockerExe, ["info", "--format", "{{.ServerVersion}}"], {
       timeout: 2500,
       windowsHide: true,
       maxBuffer: 64 * 1024,
@@ -285,8 +318,8 @@ export async function detectHostCapabilities(workspaceRoot: string): Promise<Hos
   const uvExe = resolveUvExecutable(workspaceRoot);
   const serenaExe = resolveSerenaExecutable(workspaceRoot);
 
-  const [docker, rg, ast_grep, codebase_memory_mcp, uv, serena] = await Promise.all([
-    isDockerDaemonAvailable(),
+  const [dockerBackend, rg, ast_grep, codebase_memory_mcp, uv, serena] = await Promise.all([
+    detectDockerBackend(),
     probeExecutable(rgExe, ["--version"]),
     probeExecutable(astGrepExe, ["--version"]),
     probeExecutable(cbmExe, ["--version"]),
@@ -294,10 +327,29 @@ export async function detectHostCapabilities(workspaceRoot: string): Promise<Hos
     probeSerenaExecutable(serenaExe)
   ]);
 
+  let dockerStatus: DockerStatus;
+  let dockerDetail: string;
+  if (dockerBackend.available) {
+    dockerStatus = "ready";
+    dockerDetail =
+      dockerBackend.mode === "wsl"
+        ? `Docker Engine ready via WSL2 (${dockerBackend.wslDistro ?? "default"})`
+        : "Docker Engine ready";
+  } else if (await isDockerInstalledOnHost()) {
+    dockerStatus = "daemon_stopped";
+    dockerDetail =
+      "Docker CLI / Docker Desktop is installed, but the Docker daemon is stopped. Start Docker Desktop (or the docker service) to enable Linux containers.";
+  } else {
+    dockerStatus = "not_installed";
+    dockerDetail = "Docker is not installed on this host (native runtime is active).";
+  }
+
   return {
     runtimes: {
       native: true,
-      docker
+      docker: dockerBackend.available,
+      docker_status: dockerStatus,
+      docker_detail: dockerDetail
     },
     binaries: {
       rg,

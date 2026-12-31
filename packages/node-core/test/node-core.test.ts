@@ -115,6 +115,9 @@ describe("node-core tools", () => {
     const status = await getNodeStatus(ctx);
     expect(status.runtimes.native).toBe(true);
     expect(typeof status.runtimes.docker).toBe("boolean");
+    expect(["ready", "daemon_stopped", "not_installed"]).toContain(status.runtimes.docker_status);
+    expect(typeof status.runtimes.docker_detail).toBe("string");
+    expect(status.runtimes.docker_detail.length).toBeGreaterThan(0);
     expect(status.shell.command_separator).toBe(process.platform === "win32" ? ";" : "&&");
     expect(status.workspace_root.toLowerCase()).toBe(fs.realpathSync(tmpRoot).toLowerCase());
     expect(typeof status.binaries.rg.available).toBe("boolean");

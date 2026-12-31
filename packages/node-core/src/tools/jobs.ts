@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { ERROR_CODES, GatewayError } from "@allincode/shared";
 import { assertMountSafe } from "../runtime/docker-runtime.js";
-import { detectDockerBackend, type DockerBackend } from "../runtime/env-detect.js";
+import { detectDockerBackend, resolveDockerExecutable, type DockerBackend } from "../runtime/env-detect.js";
 import { resolveJailedPath, toWorkspaceRelativePosix } from "../security/workspace.js";
 import { sha256HexSync } from "./fs-tools.js";
 
@@ -164,7 +164,7 @@ function getDockerInvocation(
     return { file: "wsl.exe", args: wslArgs, detached: false };
   }
 
-  return { file: "docker", args: dockerArgs, detached: process.platform !== "win32" };
+  return { file: resolveDockerExecutable(), args: dockerArgs, detached: process.platform !== "win32" };
 }
 
 function removeDockerContainerSync(backend: DockerBackend | undefined, containerName: string | undefined): void {
@@ -180,7 +180,7 @@ function removeDockerContainerSync(backend: DockerBackend | undefined, container
       wslArgs.push("docker", "rm", "-f", containerName);
       spawnSync("wsl.exe", wslArgs, { windowsHide: true, stdio: "ignore", timeout: 5000 });
     } else {
-      spawnSync("docker", ["rm", "-f", containerName], {
+      spawnSync(resolveDockerExecutable(), ["rm", "-f", containerName], {
         windowsHide: true,
         stdio: "ignore",
         timeout: 5000
