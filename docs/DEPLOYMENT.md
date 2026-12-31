@@ -124,17 +124,21 @@ Configure any Streamable HTTP MCP client with:
 
 ## 6. Windows Troubleshooting: WSL2 / Hyper-V Freeze or Unexpected Reboot (Kernel-Power 41)
 
-On some Windows PCs (older BIOS/chipset drivers, or third-party antivirus software with Hardware Virtualization enabled), activating Windows `VirtualMachinePlatform` / WSL2 can cause hard freezes or spontaneous Kernel-Power `Event ID 41` reboots. That is why `scripts/install.ps1` leaves WSL2/Hyper-V untouched by default (using `native` host runtime safely) unless `-WithDocker` is explicitly passed.
+On older Windows PCs whose CPU lacks **SLAT** (Second Level Address Translation / EPT / RVI, typically CPUs without SSE4.2/POPCNT) or where third-party antivirus software conflicts with Hyper-V, activating Windows `VirtualMachinePlatform` / Hyper-V / WSL2 can cause hard freezes or spontaneous Kernel-Power `Event ID 41` reboots. Modern CPUs with VT-x/AMD-V + SLAT work normally with `-WithDocker`.
 
-If you enabled WSL2/Docker and experience freezes or unexpected reboots:
+`scripts/install.ps1` leaves WSL2/Hyper-V untouched by default (and when `-WithDocker` is passed, checks `HypervisorPresent`, SLAT, BIOS virtualization, pending reboots, and conflicting antivirus before proceeding). If you previously enabled WSL2/Hyper-V on an incompatible PC and experience freezes or unexpected reboots:
 
-1. **Inspect the last reboot reasons in PowerShell:**
+1. **Inspect the last reboot reasons and Hyper-V hardware support in PowerShell:**
    ```powershell
    Get-WinEvent -FilterHashtable @{LogName='System'; Id=41,1001,1074} -MaxEvents 5 | Format-Table TimeCreated, Id, Message -Wrap
+   systeminfo | findstr /i "Hyper-V"
    ```
-2. **Cleanly roll back WSL2 & Hyper-V (`VirtualMachinePlatform`) in Administrator PowerShell**, then reboot once:
+2. **Cleanly roll back WSL2 & Hyper-V in Administrator PowerShell**, then reboot once from the Start Menu:
    ```powershell
    dism.exe /online /disable-feature /featurename:VirtualMachinePlatform /norestart
    dism.exe /online /disable-feature /featurename:Microsoft-Windows-Subsystem-Linux /norestart
+   dism.exe /online /disable-feature /featurename:Microsoft-Hyper-V-All /norestart
+   dism.exe /online /disable-feature /featurename:HypervisorPlatform /norestart
+   bcdedit /set hypervisorlaunchtype off
    ```
 3. Continue running AllInCode on the stable native Windows runtime with `.\Start-AllInCode.bat` (or `.\Start-AllInCode.bat -SkipDocker`).

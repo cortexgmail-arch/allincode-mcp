@@ -618,14 +618,31 @@ function Test-PendingReboot {
     return $false
 }
 
-function Test-HardwareVirtualizationEnabled {
+function Test-HyperVCpuCompatibility {
     try {
+        # When Hyper-V is already running, Windows hides VT-x/SLAT flags in Win32_Processor (returning False).
+        # Check Win32_ComputerSystem.HypervisorPresent first to avoid false negatives on ready hosts.
+        $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $cs -and $cs.HypervisorPresent -eq $true) {
+            return [PSCustomObject]@{ Compatible = $true; Reason = 'hypervisor_already_active' }
+        }
         $cpu = Get-CimInstance -ClassName Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($null -ne $cpu -and $null -ne $cpu.VirtualizationFirmwareEnabled) {
-            return [bool]$cpu.VirtualizationFirmwareEnabled
+        if ($null -ne $cpu) {
+            if ($cpu.SecondLevelAddressTranslationExtensions -eq $false) {
+                return [PSCustomObject]@{
+                    Compatible = $false
+                    Reason     = 'CPU does not support SLAT (Second Level Address Translation / EPT / RVI), which is required for Hyper-V and WSL2.'
+                }
+            }
+            if ($cpu.VirtualizationFirmwareEnabled -eq $false) {
+                return [PSCustomObject]@{
+                    Compatible = $false
+                    Reason     = 'Hardware virtualization (Intel VT-x / AMD-V) is disabled in BIOS/UEFI.'
+                }
+            }
         }
     } catch {}
-    return $null
+    return [PSCustomObject]@{ Compatible = $true; Reason = 'ok' }
 }
 
 function Get-ConflictingAntivirusProducts {
@@ -707,10 +724,10 @@ function Ensure-DockerRuntime {
         return
     }
 
-    $virtEnabled = Test-HardwareVirtualizationEnabled
-    if ($virtEnabled -eq $false) {
-        Write-Host '  [WARN] Hardware virtualization (Intel VT-x / AMD-V) is DISABLED in BIOS/UEFI.' -ForegroundColor Yellow
-        Write-Host '         Enable virtualization in BIOS first; skipping WSL2/Docker setup (native runtime remains active).' -ForegroundColor Yellow
+    $cpuCompat = Test-HyperVCpuCompatibility
+    if (-not $cpuCompat.Compatible) {
+        Write-Host "  [WARN] $($cpuCompat.Reason)" -ForegroundColor Yellow
+        Write-Host '         Skipping WSL2/Docker setup to prevent Windows freezes/reboots (native runtime remains active).' -ForegroundColor Yellow
         return
     }
 
