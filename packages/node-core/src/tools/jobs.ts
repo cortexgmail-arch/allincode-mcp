@@ -157,7 +157,9 @@ function getDockerInvocation(
     if (backend.wslDistro) {
       wslArgs.push("-d", backend.wslDistro);
     }
-    wslArgs.push("--");
+    // Use --exec (direct execvp) instead of -- so WSL2's host login shell NEVER
+    // evaluates $?, $VAR, or $(...) before the command enters the container.
+    wslArgs.push("--exec");
     if (backend.wslSudo) {
       wslArgs.push("sudo", "-n");
     }
@@ -176,7 +178,7 @@ function removeDockerContainerSync(backend: DockerBackend | undefined, container
     if (backend.mode === "wsl") {
       const wslArgs: string[] = [];
       if (backend.wslDistro) wslArgs.push("-d", backend.wslDistro);
-      wslArgs.push("--");
+      wslArgs.push("--exec");
       if (backend.wslSudo) wslArgs.push("sudo", "-n");
       wslArgs.push("docker", "rm", "-f", containerName);
       spawnSync("wsl.exe", wslArgs, { windowsHide: true, stdio: "ignore", timeout: 5000 });
@@ -212,9 +214,13 @@ export function buildJobArgsHashInput(
 
 function getShellInvocation(command: string): { file: string; args: string[]; detached: boolean } {
   if (process.platform === "win32") {
+    // Force UTF-8 output encoding in Windows PowerShell 5.1 so non-ASCII text
+    // (Persian, Arabic, CJK) and 4-byte emojis are never corrupted to '?'.
+    const utf8Prefix =
+      "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; ";
     return {
       file: "powershell.exe",
-      args: ["-NoProfile", "-NonInteractive", "-Command", command],
+      args: ["-NoProfile", "-NonInteractive", "-Command", `${utf8Prefix}${command}`],
       detached: false
     };
   }
@@ -490,7 +496,7 @@ export class JobManager {
     let dockerBackend: DockerBackend | undefined;
     let containerName: string | undefined;
     if (input.runtime === "docker") {
-      dockerBackend = await detectDockerBackend();
+      dockerBackend = await detectDockerBackend({ forceRefreshIfFailed: true, wslTimeoutMs: 15_000 });
       if (!dockerBackend.available) {
         throw new GatewayError(
           ERROR_CODES.INVALID_PARAMS,

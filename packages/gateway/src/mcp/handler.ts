@@ -736,6 +736,33 @@ export async function handleMcpRequest(
             );
           }
 
+          // Gateway-level secret boundary: enforce *.local.json protection uniformly across ALL
+          // tunnel connectors (including local-serena read_file, search_for_pattern, execute_shell_command, etc.)
+          const protectedArgKeys = [
+            "path",
+            "relative_path",
+            "file_path",
+            "file_mask",
+            "glob",
+            "paths_include_glob",
+            "command"
+          ];
+          for (const key of protectedArgKeys) {
+            const rawVal = toolArgs[key];
+            if (typeof rawVal === "string") {
+              const normalizedVal = rawVal.replace(/\\/g, "/").toLowerCase();
+              if (
+                normalizedVal.includes(".local.json") ||
+                /(?:^|\/)(?:tray|mcp-proxy)\.local\.json\b/.test(normalizedVal)
+              ) {
+                throw new GatewayError(
+                  ERROR_CODES.ACCESS_DENIED,
+                  `Tool '${toolName}' argument '${key}' references protected *.local.json secret config and is blocked by gateway security policy.`
+                );
+              }
+            }
+          }
+
           let forwardArgs: Record<string, unknown> = { ...toolArgs };
           let sessionEnforcement = null;
           if (toolName === "session_init") {

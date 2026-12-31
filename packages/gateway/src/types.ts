@@ -11,5 +11,5 @@ export interface Env {
 }
 
 export const GATEWAY_SERVICE_NAME = "allincode-mcp";
-export const GATEWAY_VERSION = "1.0.0";
+export const GATEWAY_VERSION = "1.1.0";
 export const GLOBAL_DO_NAME = "global";

@@ -169,7 +169,7 @@ describe("MCP Streamable HTTP gateway, scratchpad, idempotency & kill switch", (
       expect(initBody.result.protocolVersion).toBe("2025-11-25");
       expect(initBody.result.serverInfo).toEqual({
         name: "allincode-mcp",
-        version: "1.0.0"
+        version: "1.1.0"
       });
       expect(initBody.result.capabilities.tools.listChanged).toBe(false);
 

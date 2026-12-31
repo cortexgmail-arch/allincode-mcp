@@ -308,7 +308,11 @@ function detectStack(targetDir: string, requested: VerifyStack): "python" | "rus
   if (requested !== "auto") {
     return requested;
   }
-  if (fs.existsSync(path.join(targetDir, "pyproject.toml"))) {
+  if (
+    fs.existsSync(path.join(targetDir, "pyproject.toml")) ||
+    fs.existsSync(path.join(targetDir, "requirements.txt")) ||
+    fs.existsSync(path.join(targetDir, "setup.py"))
+  ) {
     return "python";
   }
   if (fs.existsSync(path.join(targetDir, "Cargo.toml"))) {
@@ -317,9 +321,17 @@ function detectStack(targetDir: string, requested: VerifyStack): "python" | "rus
   if (fs.existsSync(path.join(targetDir, "package.json"))) {
     return "node";
   }
+  try {
+    const entries = fs.readdirSync(targetDir);
+    if (entries.some((name) => name.endsWith(".py"))) {
+      return "python";
+    }
+  } catch {
+    // Ignore read errors and fall through to error below
+  }
   throw new GatewayError(
     ERROR_CODES.INVALID_PARAMS,
-    "Could not auto-detect project stack (no pyproject.toml, Cargo.toml, or package.json found)."
+    "Could not auto-detect project stack (no pyproject.toml, *.py, Cargo.toml, or package.json found)."
   );
 }
 

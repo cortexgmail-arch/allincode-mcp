@@ -243,12 +243,17 @@ export function resolveDockerExecutable(): string {
   return "docker";
 }
 
-const DOCKER_CACHE_OK_TTL_MS = 60_000;
-const DOCKER_CACHE_FAIL_TTL_MS = 10_000;
-const WSL_DOCKER_PROBE_TIMEOUT_MS = 8_000;
+const DOCKER_CACHE_OK_TTL_MS = 300_000;
+const DOCKER_CACHE_FAIL_TTL_MS = 5_000;
+const WSL_DOCKER_PROBE_TIMEOUT_MS = 10_000;
 
 let dockerBackendCache: { backend: DockerBackend; expiresAt: number } | null = null;
 let dockerBackendInFlight: Promise<DockerBackend> | null = null;
+
+export interface DetectDockerOptions {
+  forceRefreshIfFailed?: boolean;
+  wslTimeoutMs?: number;
+}
 
 export function clearDockerBackendCache(): void {
   dockerBackendCache = null;
@@ -256,14 +261,15 @@ export function clearDockerBackendCache(): void {
 
 async function probeWslDistroDocker(
   distro: string,
-  signal: AbortSignal
+  signal: AbortSignal,
+  timeoutMs: number
 ): Promise<DockerBackend> {
   try {
     await execFileAsync(
       "wsl.exe",
-      ["-d", distro, "--", "docker", "info", "--format", "{{.ServerVersion}}"],
+      ["-d", distro, "--exec", "docker", "info", "--format", "{{.ServerVersion}}"],
       {
-        timeout: WSL_DOCKER_PROBE_TIMEOUT_MS,
+        timeout: timeoutMs,
         windowsHide: true,
         maxBuffer: 64 * 1024,
         signal
@@ -281,9 +287,9 @@ async function probeWslDistroDocker(
     // Fall back to non-interactive sudo -n only when direct docker hit a permission/socket error
     await execFileAsync(
       "wsl.exe",
-      ["-d", distro, "--", "sudo", "-n", "docker", "info", "--format", "{{.ServerVersion}}"],
+      ["-d", distro, "--exec", "sudo", "-n", "docker", "info", "--format", "{{.ServerVersion}}"],
       {
-        timeout: WSL_DOCKER_PROBE_TIMEOUT_MS,
+        timeout: timeoutMs,
         windowsHide: true,
         maxBuffer: 64 * 1024,
         signal
@@ -301,7 +307,7 @@ async function isDockerInstalledInWsl(distros: string[]): Promise<boolean> {
   try {
     const { stdout } = await execFileAsync(
       "wsl.exe",
-      ["-d", primary, "--", "which", "docker"],
+      ["-d", primary, "--exec", "which", "docker"],
       {
         timeout: 3_000,
         windowsHide: true,
@@ -334,7 +340,7 @@ async function isDockerInstalledOnHost(wslDistros: string[] = []): Promise<boole
   return isDockerInstalledInWsl(wslDistros);
 }
 
-async function detectDockerBackendUncached(): Promise<DockerBackend> {
+async function detectDockerBackendUncached(wslTimeoutMs = WSL_DOCKER_PROBE_TIMEOUT_MS): Promise<DockerBackend> {
   // Discover WSL distros BEFORE spawning the native docker probe so Promise.any()
   // attaches rejection handlers synchronously (avoids unhandled ENOENT rejections).
   const distros = process.platform === "win32" ? await discoverWslDistros() : [];
@@ -351,10 +357,10 @@ async function detectDockerBackendUncached(): Promise<DockerBackend> {
 
   let wslTimedOut = false;
   // On Windows, probe discovered WSL2 distros sequentially (direct first, sudo -n only on
-  // permission error) with an 8s timeout to handle cold WSL2 startup without doubling load.
+  // permission error) to handle cold WSL2 startup without doubling load.
   for (const distro of distros.slice(0, 3)) {
     probes.push(
-      probeWslDistroDocker(distro, controller.signal).catch((err) => {
+      probeWslDistroDocker(distro, controller.signal, wslTimeoutMs).catch((err) => {
         const e = err as { killed?: boolean; code?: string | number; signal?: string };
         if (e?.killed || e?.signal === "SIGTERM" || e?.code === "ETIMEDOUT") {
           wslTimedOut = true;
@@ -373,19 +379,32 @@ async function detectDockerBackendUncached(): Promise<DockerBackend> {
   }
 }
 
-export async function detectDockerBackend(): Promise<DockerBackend> {
+export async function detectDockerBackend(options?: DetectDockerOptions): Promise<DockerBackend> {
   const now = Date.now();
   if (dockerBackendCache && now < dockerBackendCache.expiresAt) {
-    return dockerBackendCache.backend;
+    if (dockerBackendCache.backend.available || !options?.forceRefreshIfFailed) {
+      return dockerBackendCache.backend;
+    }
   }
-  if (dockerBackendInFlight) {
+  if (dockerBackendInFlight && !options?.forceRefreshIfFailed) {
     return dockerBackendInFlight;
   }
-  const promise = detectDockerBackendUncached().then((backend) => {
-    dockerBackendCache = {
-      backend,
-      expiresAt: Date.now() + (backend.available ? DOCKER_CACHE_OK_TTL_MS : DOCKER_CACHE_FAIL_TTL_MS)
-    };
+  const wslTimeoutMs = options?.wslTimeoutMs ?? WSL_DOCKER_PROBE_TIMEOUT_MS;
+  const promise = detectDockerBackendUncached(wslTimeoutMs).then((backend) => {
+    // Never negatively cache transient WSL2 timeouts so subsequent calls can immediately succeed
+    if (backend.available) {
+      dockerBackendCache = {
+        backend,
+        expiresAt: Date.now() + DOCKER_CACHE_OK_TTL_MS
+      };
+    } else if (!backend.wslTimedOut) {
+      dockerBackendCache = {
+        backend,
+        expiresAt: Date.now() + DOCKER_CACHE_FAIL_TTL_MS
+      };
+    } else {
+      dockerBackendCache = null;
+    }
     return backend;
   });
   dockerBackendInFlight = promise;
