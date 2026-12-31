@@ -177,7 +177,7 @@ async function ensureLocalSession(channel, targetUrl) {
 
 async function probeLocalChannelReady(channel) {
   try {
-    const res = await sendLocalInitialize(channel, CHANNELS[channel], 4_000, "ready");
+    const res = await sendLocalInitialize(channel, CHANNELS[channel], 10_000, "ready");
     return res.ok ? { ok: true, note: "200 OK" } : { ok: false, note: `HTTP ${res.status}` };
   } catch (err) {
     return { ok: false, note: String(err?.cause?.code || err?.message || err) };
