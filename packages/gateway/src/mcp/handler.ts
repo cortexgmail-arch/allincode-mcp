@@ -745,12 +745,19 @@ export async function handleMcpRequest(
             "file_mask",
             "glob",
             "paths_include_glob",
-            "command"
+            "command",
+            "commands"
           ];
           for (const key of protectedArgKeys) {
             const rawVal = toolArgs[key];
-            if (typeof rawVal === "string") {
-              const normalizedVal = rawVal.replace(/\\/g, "/").toLowerCase();
+            const valuesToCheck =
+              typeof rawVal === "string"
+                ? [rawVal]
+                : Array.isArray(rawVal)
+                  ? rawVal.filter((v): v is string => typeof v === "string")
+                  : [];
+            for (const item of valuesToCheck) {
+              const normalizedVal = item.replace(/\\/g, "/").toLowerCase();
               if (
                 normalizedVal.includes(".local.json") ||
                 /(?:^|\/)(?:tray|mcp-proxy)\.local\.json\b/.test(normalizedVal)

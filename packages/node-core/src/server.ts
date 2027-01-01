@@ -281,12 +281,14 @@ export function createNodeCoreServer(
     {
       title: "Run Async Job",
       description:
-        "Run a shell command inside a jailed project_dir with request_id idempotency and bounded 4 MB log capture. Uses Windows PowerShell 5.1 on win32 (chain commands with ';', not '&&') and bash -lc on POSIX. Waits up to wait_seconds (default 5s; prefer <= 8s for long commands to avoid MCP client timeouts) before returning a running job_id for streaming via job_logs. Supports queue_if_offline when called through the gateway.",
+        "Run a shell command (or ordered `commands` array with fail-fast `stop_on_error`, default true) inside a jailed project_dir with request_id idempotency and bounded 4 MB log capture. Auto-prefers pwsh (PowerShell 7) on win32 when available, falling back to Windows PowerShell 5.1, and uses bash -lc on POSIX. Injects PYTHONUNBUFFERED=1 and NO_COLOR=1 for live unbuffered streaming. Waits up to wait_seconds (default 5s; prefer <= 8s for long commands) before returning a running job_id for streaming via job_logs. Supports queue_if_offline when called through the gateway.",
       inputSchema: {
-        command: z.string().min(1).max(4096),
+        command: z.string().min(1).max(4096).optional(),
+        commands: z.array(z.string().min(1).max(4096)).min(1).max(50).optional(),
+        stop_on_error: z.boolean().optional(),
         project_dir: z.string().max(512).optional(),
         wait_seconds: z.number().min(0).max(15).optional(),
-        timeout_seconds: z.number().int().min(1).max(600).optional(),
+        timeout_seconds: z.number().int().min(1).max(1800).optional(),
         request_id: z.string().min(1).max(128),
         queue_if_offline: z.boolean().optional(),
         ttl_hours: z.number().positive().finite().max(24 * 30).optional(),
@@ -294,7 +296,8 @@ export function createNodeCoreServer(
         image: z.string().min(1).max(256).optional(),
         cpu_cores: z.number().min(0.25).max(16).optional(),
         memory_mb: z.number().int().min(64).max(16384).optional(),
-        network_mode: z.enum(["none", "bridge", "host"]).optional()
+        network_mode: z.enum(["none", "bridge", "host"]).optional(),
+        strip_ansi: z.boolean().optional()
       },
       annotations: {
         readOnlyHint: false,
@@ -317,11 +320,13 @@ export function createNodeCoreServer(
     {
       title: "Read Job Logs",
       description:
-        "Read UTF-8 safe resumable byte-offset log chunks for a job started by job_run.",
+        "Read UTF-8 safe resumable byte-offset log chunks for a job started by job_run. Strips ANSI escape codes by default (pass strip_ansi=false for raw output) while preserving exact raw byte offsets. Pass wait_seconds (0-15) to long-poll for new output or job completion without busy-looping.",
       inputSchema: {
         job_id: z.string().min(1).max(64),
         offset: z.number().int().min(0).optional(),
-        limit_kb: z.number().int().min(1).max(128).optional()
+        limit_kb: z.number().int().min(1).max(128).optional(),
+        strip_ansi: z.boolean().optional(),
+        wait_seconds: z.number().min(0).max(15).optional()
       },
       annotations: {
         readOnlyHint: true,
@@ -332,7 +337,7 @@ export function createNodeCoreServer(
     },
     async (args) => {
       try {
-        return okResult(jobManager.readLogs(args));
+        return okResult(await jobManager.readLogs(args));
       } catch (err) {
         return errorResult(err);
       }
@@ -358,6 +363,32 @@ export function createNodeCoreServer(
     async (args) => {
       try {
         return okResult(await jobManager.stopJob(args.job_id));
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "job_list",
+    {
+      title: "List Jobs",
+      description:
+        "List running and recent background jobs on the local node (newest first), including status, pid, exit_code, duration_ms, and command_preview.",
+      inputSchema: {
+        status: z.enum(["all", "running", "finished"]).optional(),
+        limit: z.number().int().min(1).max(200).optional()
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false
+      }
+    },
+    async (args) => {
+      try {
+        return okResult(jobManager.listJobs(args));
       } catch (err) {
         return errorResult(err);
       }

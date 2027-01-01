@@ -8,13 +8,15 @@ import { assertMountSafe } from "../runtime/docker-runtime.js";
 import { detectDockerBackend, resolveDockerExecutable, type DockerBackend } from "../runtime/env-detect.js";
 import { resolveJailedPath, toWorkspaceRelativePosix } from "../security/workspace.js";
 import { sha256HexSync } from "./fs-tools.js";
+import { stripAnsi } from "./verify.js";
 
 export const MAX_JOB_LOG_BYTES = 4 * 1024 * 1024;
 export const MAX_CONCURRENT_JOBS = 8;
 export const MAX_JOB_HISTORY = 200;
+export const MAX_JOB_TIMEOUT_SECONDS = 1800;
 const TRUNCATION_MARKER = "\n[...LOG TRUNCATED AT 4 MB...]\n";
 
-export type JobStatus = "running" | "completed" | "failed" | "stopped";
+export type JobStatus = "running" | "completed" | "failed" | "stopped" | "timed_out";
 
 interface InternalJobRecord {
   jobId: string;
@@ -33,12 +35,15 @@ interface InternalJobRecord {
   child: ChildProcess | null;
   timeoutTimer: ReturnType<typeof setTimeout> | null;
   exitPromise: Promise<void>;
+  waiters: Set<() => void>;
   dockerBackend?: DockerBackend;
   containerName?: string;
 }
 
 export interface JobRunInput {
-  command: string;
+  command?: string | undefined;
+  commands?: string[] | undefined;
+  stop_on_error?: boolean | undefined;
   project_dir?: string | undefined;
   wait_seconds?: number | undefined;
   timeout_seconds?: number | undefined;
@@ -50,6 +55,7 @@ export interface JobRunInput {
   cpu_cores?: number | undefined;
   memory_mb?: number | undefined;
   network_mode?: "none" | "bridge" | "host" | undefined;
+  strip_ansi?: boolean | undefined;
 }
 
 export interface JobRunResult {
@@ -85,6 +91,25 @@ export interface JobStopResult {
   exit_code: number | null;
   stopped: boolean;
   already_finished?: boolean;
+}
+
+export interface JobListEntry {
+  job_id: string;
+  status: JobStatus;
+  pid: number | null;
+  exit_code: number | null;
+  project_dir: string;
+  command_preview: string;
+  started_at: number;
+  duration_ms: number;
+  total_bytes: number;
+  timed_out?: boolean;
+}
+
+export interface JobListResult {
+  jobs: JobListEntry[];
+  running_count: number;
+  total_count: number;
 }
 
 function canonicalJson(value: unknown): string {
@@ -142,6 +167,14 @@ function getDockerInvocation(
     `--memory-swap=${memoryMb}m`,
     "--pids-limit=128",
     `--network=${networkMode}`,
+    "-e",
+    "PYTHONUNBUFFERED=1",
+    "-e",
+    "PYTHONIOENCODING=utf-8",
+    "-e",
+    "NO_COLOR=1",
+    "-e",
+    "FORCE_COLOR=0",
     "-v",
     `${mountPath}:/workspace:rw`,
     "-w",
@@ -202,6 +235,8 @@ export function buildJobArgsHashInput(
 ): Record<string, unknown> {
   return {
     command,
+    ...(input.commands !== undefined ? { commands: input.commands } : {}),
+    ...(input.stop_on_error !== undefined ? { stop_on_error: input.stop_on_error } : {}),
     project_dir: relProjectDir,
     timeout_seconds: timeoutSeconds,
     runtime: input.runtime ?? "native",
@@ -212,14 +247,92 @@ export function buildJobArgsHashInput(
   };
 }
 
+export interface DetectedWindowsShell {
+  file: "pwsh.exe" | "powershell.exe";
+  variant: "pwsh-7" | "windows-powershell-5.1";
+  commandSeparator: "&&" | ";";
+}
+
+let cachedWindowsShell: DetectedWindowsShell | null = null;
+
+export function detectWindowsShell(): DetectedWindowsShell {
+  if (cachedWindowsShell) {
+    return cachedWindowsShell;
+  }
+  try {
+    const probe = spawnSync("pwsh.exe", ["-NoProfile", "-Command", "$PSVersionTable.PSVersion.Major"], {
+      windowsHide: true,
+      stdio: "ignore",
+      timeout: 2000
+    });
+    if (probe.status === 0 && !probe.error) {
+      cachedWindowsShell = {
+        file: "pwsh.exe",
+        variant: "pwsh-7",
+        commandSeparator: "&&"
+      };
+      return cachedWindowsShell;
+    }
+  } catch {
+    // Fall back to Windows PowerShell 5.1
+  }
+  cachedWindowsShell = {
+    file: "powershell.exe",
+    variant: "windows-powershell-5.1",
+    commandSeparator: ";"
+  };
+  return cachedWindowsShell;
+}
+
+export function composeJobCommand(
+  input: Pick<JobRunInput, "command" | "commands" | "stop_on_error" | "runtime">
+): { effectiveCommand: string; displayCommand: string } {
+  const trimmedCommands = (input.commands ?? [])
+    .map((c) => c.trim())
+    .filter((c) => c.length > 0);
+  const singleCommand = (input.command ?? "").trim();
+
+  if (trimmedCommands.length === 0 && singleCommand.length === 0) {
+    throw new GatewayError(
+      ERROR_CODES.INVALID_PARAMS,
+      "job_run requires a non-empty 'command' or 'commands' array."
+    );
+  }
+
+  if (trimmedCommands.length === 0) {
+    return { effectiveCommand: singleCommand, displayCommand: singleCommand };
+  }
+
+  const allSteps = singleCommand.length > 0 ? [singleCommand, ...trimmedCommands] : trimmedCommands;
+  const stopOnError = input.stop_on_error !== false;
+  const isPosixTarget = input.runtime === "docker" || process.platform !== "win32";
+
+  if (isPosixTarget) {
+    const effective = stopOnError ? `set -e\n${allSteps.join("\n")}` : allSteps.join("\n");
+    return { effectiveCommand: effective, displayCommand: allSteps.join(" && ") };
+  }
+
+  if (!stopOnError) {
+    return { effectiveCommand: allSteps.join("\n"), displayCommand: allSteps.join("; ") };
+  }
+
+  const winSteps = allSteps.map(
+    (step) =>
+      `$global:LASTEXITCODE = 0\n${step}\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`
+  );
+  const effective = `$ErrorActionPreference = 'Stop'\n${winSteps.join("\n")}`;
+  return { effectiveCommand: effective, displayCommand: allSteps.join(" && ") };
+}
+
 function getShellInvocation(command: string): { file: string; args: string[]; detached: boolean } {
   if (process.platform === "win32") {
-    // Force UTF-8 output encoding in Windows PowerShell 5.1 so non-ASCII text
+    const winShell = detectWindowsShell();
+    // Force UTF-8 output encoding in Windows PowerShell so non-ASCII text
     // (Persian, Arabic, CJK) and 4-byte emojis are never corrupted to '?'.
     const utf8Prefix =
       "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; ";
     return {
-      file: "powershell.exe",
+      file: winShell.file,
       args: ["-NoProfile", "-NonInteractive", "-Command", `${utf8Prefix}${command}`],
       detached: false
     };
@@ -439,10 +552,7 @@ export class JobManager {
   }
 
   public async runJob(workspaceRoot: string, input: JobRunInput): Promise<JobRunResult> {
-    const command = input.command.trim();
-    if (command.length === 0) {
-      throw new GatewayError(ERROR_CODES.INVALID_PARAMS, "job_run requires a non-empty command.");
-    }
+    const { effectiveCommand: command, displayCommand } = composeJobCommand(input);
     if (!input.request_id || input.request_id.trim().length === 0) {
       throw new GatewayError(ERROR_CODES.INVALID_PARAMS, "job_run requires a non-empty request_id.");
     }
@@ -457,7 +567,10 @@ export class JobManager {
     const relProjectDir = toWorkspaceRelativePosix(workspaceRoot, jailedCwd) || ".";
 
     const waitSeconds = Math.min(Math.max(0, input.wait_seconds ?? 5), 15);
-    const timeoutSeconds = Math.min(Math.max(1, input.timeout_seconds ?? 120), 600);
+    const timeoutSeconds = Math.min(
+      Math.max(1, input.timeout_seconds ?? 120),
+      MAX_JOB_TIMEOUT_SECONDS
+    );
     const scopeKey = `job_run:${input.request_id}`;
     const argsSha256 = sha256HexSync(
       canonicalJson(buildJobArgsHashInput(command, relProjectDir, timeoutSeconds, input))
@@ -472,7 +585,7 @@ export class JobManager {
         );
       }
       const existingJob = this.jobs.get(existingIdem.jobId)!;
-      return this.buildRunSnapshot(existingJob, true);
+      return this.buildRunSnapshot(existingJob, true, input.strip_ansi !== false);
     }
 
     let runningCount = 0;
@@ -514,8 +627,18 @@ export class JobManager {
     }
     const startedAt = Date.now();
 
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      PYTHONUNBUFFERED: "1",
+      PYTHONIOENCODING: "utf-8",
+      NO_COLOR: "1",
+      FORCE_COLOR: "0",
+      TERM: "dumb"
+    };
+
     const child = spawn(shell.file, shell.args, {
       cwd: jailedCwd,
+      env: childEnv,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
       detached: shell.detached
@@ -529,7 +652,7 @@ export class JobManager {
     const record: InternalJobRecord = {
       jobId,
       requestId: input.request_id,
-      command,
+      command: displayCommand,
       projectDir: relProjectDir,
       status: "running",
       pid: child.pid ?? null,
@@ -543,14 +666,27 @@ export class JobManager {
       child,
       timeoutTimer: null,
       exitPromise,
+      waiters: new Set(),
       ...(dockerBackend ? { dockerBackend } : {}),
       ...(containerName ? { containerName } : {})
     };
 
+    const notifyWaiters = (): void => {
+      if (record.waiters.size === 0) return;
+      const callbacks = Array.from(record.waiters);
+      record.waiters.clear();
+      for (const wake of callbacks) {
+        wake();
+      }
+    };
+
     const markerBuf = Buffer.from(TRUNCATION_MARKER, "utf8");
     const maxBodyBytes = MAX_JOB_LOG_BYTES - markerBuf.byteLength;
-    const appendChunk = (chunk: Buffer): void => {
+    const appendChunk = (chunk: Buffer, allowAfterTermination = false): void => {
       if (record.truncated || chunk.byteLength === 0) {
+        return;
+      }
+      if (!allowAfterTermination && (record.timedOut || record.status === "stopped")) {
         return;
       }
       const remainingBody = maxBodyBytes - record.totalBytes;
@@ -570,15 +706,18 @@ export class JobManager {
         record.totalBytes += markerBuf.byteLength;
         record.truncated = true;
       }
+      notifyWaiters();
     };
 
     const normalizeStdout = createStreamChunkNormalizer();
     const normalizeStderr = createStreamChunkNormalizer();
     child.stdout?.on("data", (data: Buffer | string) => {
+      if (record.timedOut || record.status === "stopped") return;
       const raw = Buffer.isBuffer(data) ? data : Buffer.from(data, "utf8");
       appendChunk(normalizeStdout(raw));
     });
     child.stderr?.on("data", (data: Buffer | string) => {
+      if (record.timedOut || record.status === "stopped") return;
       const raw = Buffer.isBuffer(data) ? data : Buffer.from(data, "utf8");
       appendChunk(normalizeStderr(raw));
     });
@@ -592,15 +731,20 @@ export class JobManager {
         record.endedAt = Date.now();
         record.exitCode = exitCode;
         if (record.status === "running") {
-          record.status = exitCode === 0 && !record.timedOut ? "completed" : "failed";
+          record.status = record.timedOut
+            ? "timed_out"
+            : exitCode === 0
+              ? "completed"
+              : "failed";
         }
       }
       record.child = null;
+      notifyWaiters();
       resolveExit();
     };
 
     child.once("error", (err) => {
-      appendChunk(Buffer.from(`\n[spawn error] ${err.message}\n`, "utf8"));
+      appendChunk(Buffer.from(`\n[spawn error] ${err.message}\n`, "utf8"), true);
       finalize(-1);
     });
     child.once("close", (code) => {
@@ -610,7 +754,10 @@ export class JobManager {
     record.timeoutTimer = setTimeout(() => {
       if (record.status === "running") {
         record.timedOut = true;
-        appendChunk(Buffer.from(`\n[job timed out after ${timeoutSeconds}s]\n`, "utf8"));
+        record.status = "timed_out";
+        child.stdout?.removeAllListeners("data");
+        child.stderr?.removeAllListeners("data");
+        appendChunk(Buffer.from(`\n[job timed out after ${timeoutSeconds}s]\n`, "utf8"), true);
         killProcessTreeSync(record.child, record.pid);
         removeDockerContainerSync(record.dockerBackend, record.containerName);
       }
@@ -634,10 +781,14 @@ export class JobManager {
       }
     }
 
-    return this.buildRunSnapshot(record, false);
+    return this.buildRunSnapshot(record, false, input.strip_ansi !== false);
   }
 
-  private buildRunSnapshot(record: InternalJobRecord, replayed: boolean): JobRunResult {
+  private buildRunSnapshot(
+    record: InternalJobRecord,
+    replayed: boolean,
+    shouldStripAnsi = true
+  ): JobRunResult {
     const durationMs = (record.endedAt ?? Date.now()) - record.startedAt;
     if (record.status === "running") {
       return {
@@ -654,11 +805,12 @@ export class JobManager {
 
     const previewLimit = 32 * 1024;
     const { chunk, nextOffset } = readLogChunk(record.logPath, 0, previewLimit, record.totalBytes);
+    const output = shouldStripAnsi ? stripAnsi(chunk) : chunk;
     return {
       job_id: record.jobId,
       status: record.status,
       exit_code: record.exitCode,
-      output: chunk,
+      output,
       next_offset: nextOffset,
       total_bytes: record.totalBytes,
       eof: nextOffset >= record.totalBytes,
@@ -668,19 +820,40 @@ export class JobManager {
     };
   }
 
-  public readLogs(input: { job_id: string; offset?: number; limit_kb?: number }): JobLogsResult {
+  public async readLogs(input: {
+    job_id: string;
+    offset?: number;
+    limit_kb?: number;
+    strip_ansi?: boolean;
+    wait_seconds?: number;
+  }): Promise<JobLogsResult> {
     const record = this.jobs.get(input.job_id);
     if (!record) {
       throw new GatewayError(ERROR_CODES.INVALID_PARAMS, `Unknown job_id '${input.job_id}'.`);
     }
+    const waitSeconds = Math.min(Math.max(0, input.wait_seconds ?? 0), 15);
+    const requestedOffset = Math.max(0, Math.trunc(input.offset ?? 0));
+    if (waitSeconds > 0 && record.status === "running" && requestedOffset >= record.totalBytes) {
+      await new Promise<void>((resolve) => {
+        const wake = () => {
+          clearTimeout(timer);
+          record.waiters.delete(wake);
+          resolve();
+        };
+        const timer = setTimeout(wake, waitSeconds * 1000);
+        record.waiters.add(wake);
+      });
+    }
+
     const limitKb = Math.min(Math.max(1, Math.trunc(input.limit_kb ?? 32)), 128);
     const maxBytes = limitKb * 1024;
-    const { chunk, nextOffset, safeOffset } = readLogChunk(
+    const { chunk: rawChunk, nextOffset, safeOffset } = readLogChunk(
       record.logPath,
-      input.offset ?? 0,
+      requestedOffset,
       maxBytes,
       record.totalBytes
     );
+    const chunk = input.strip_ansi === false ? rawChunk : stripAnsi(rawChunk);
     const eof = record.status !== "running" && nextOffset >= record.totalBytes;
 
     return {
@@ -723,6 +896,11 @@ export class JobManager {
       if (record.endedAt === null) {
         record.endedAt = Date.now();
       }
+      if (record.waiters.size > 0) {
+        const callbacks = Array.from(record.waiters);
+        record.waiters.clear();
+        for (const wake of callbacks) wake();
+      }
     }
 
     return {
@@ -732,6 +910,47 @@ export class JobManager {
       exit_code: record.exitCode,
       stopped: wasRunning,
       ...(wasRunning ? {} : { already_finished: true })
+    };
+  }
+
+  public listJobs(input?: {
+    status?: "all" | "running" | "finished" | undefined;
+    limit?: number | undefined;
+  }): JobListResult {
+    const filter = input?.status ?? "all";
+    const limit = Math.min(Math.max(1, Math.trunc(input?.limit ?? 50)), MAX_JOB_HISTORY);
+    const now = Date.now();
+    let runningCount = 0;
+    const matched: JobListEntry[] = [];
+
+    for (const rec of this.jobs.values()) {
+      const isRunning = rec.status === "running";
+      if (isRunning) {
+        runningCount++;
+      }
+      if (filter === "running" && !isRunning) continue;
+      if (filter === "finished" && isRunning) continue;
+      const preview =
+        rec.command.length > 120 ? `${rec.command.slice(0, 117)}...` : rec.command;
+      matched.push({
+        job_id: rec.jobId,
+        status: rec.status,
+        pid: rec.pid,
+        exit_code: rec.exitCode,
+        project_dir: rec.projectDir,
+        command_preview: preview,
+        started_at: rec.startedAt,
+        duration_ms: (rec.endedAt ?? now) - rec.startedAt,
+        total_bytes: rec.totalBytes,
+        ...(rec.timedOut ? { timed_out: true } : {})
+      });
+    }
+
+    matched.sort((a, b) => b.started_at - a.started_at);
+    return {
+      jobs: matched.slice(0, limit),
+      running_count: runningCount,
+      total_count: this.jobs.size
     };
   }
 

@@ -89,7 +89,7 @@ describe("JobManager (job_run, job_logs, job_stop)", () => {
     let chunk1 = "";
     let nextOffset = 0;
     for (let i = 0; i < 20; i++) {
-      const logs = manager.readLogs({ job_id: started.job_id, offset: 0, limit_kb: 1 });
+      const logs = await manager.readLogs({ job_id: started.job_id, offset: 0, limit_kb: 1 });
       if (logs.chunk.includes("tick-1")) {
         chunk1 = logs.chunk;
         nextOffset = logs.next_offset;
@@ -101,7 +101,7 @@ describe("JobManager (job_run, job_logs, job_stop)", () => {
     expect(nextOffset).toBeGreaterThan(0);
 
     // Reading from nextOffset does not repeat tick-1
-    const tail = manager.readLogs({ job_id: started.job_id, offset: nextOffset, limit_kb: 1 });
+    const tail = await manager.readLogs({ job_id: started.job_id, offset: nextOffset, limit_kb: 1 });
     expect(tail.chunk).not.toContain("tick-1");
 
     // Stop kills process tree cleanly
@@ -109,7 +109,7 @@ describe("JobManager (job_run, job_logs, job_stop)", () => {
     expect(stopped.status).toBe("stopped");
     expect(stopped.stopped).toBe(true);
 
-    const afterStop = manager.readLogs({ job_id: started.job_id, offset: 0, limit_kb: 1 });
+    const afterStop = await manager.readLogs({ job_id: started.job_id, offset: 0, limit_kb: 1 });
     expect(afterStop.status).toBe("stopped");
     expect(afterStop.eof).toBe(true);
   }, 15_000);
@@ -158,12 +158,12 @@ describe("JobManager (job_run, job_logs, job_stop)", () => {
     expect(res.status).toBe("completed");
     expect(res.total_bytes).toBeLessThanOrEqual(MAX_JOB_LOG_BYTES);
 
-    const head = manager.readLogs({ job_id: res.job_id, offset: 0, limit_kb: 1 });
+    const head = await manager.readLogs({ job_id: res.job_id, offset: 0, limit_kb: 1 });
     expect(head.truncated).toBe(true);
     let offset = 0;
     let fullLog = "";
     for (let i = 0; i < 64; i++) {
-      const part = manager.readLogs({ job_id: res.job_id, offset, limit_kb: 128 });
+      const part = await manager.readLogs({ job_id: res.job_id, offset, limit_kb: 128 });
       fullLog += part.chunk;
       offset = part.next_offset;
       if (part.eof) break;
@@ -251,13 +251,159 @@ describe("JobManager (job_run, job_logs, job_stop)", () => {
     expect(res.output).toContain("Usage: wsl.exe --install");
     expect(res.output).not.toContain("\u0000");
 
-    const logs = manager.readLogs({ job_id: res.job_id, offset: 0, limit_kb: 4 });
+    const logs = await manager.readLogs({ job_id: res.job_id, offset: 0, limit_kb: 4 });
     expect(logs.chunk).toContain("Usage: wsl.exe --install");
     expect(logs.chunk).not.toContain("\u0000");
 
     const stopFinished = await manager.stopJob(res.job_id);
     expect(stopFinished.stopped).toBe(false);
     expect(stopFinished.already_finished).toBe(true);
+  }, 15_000);
+
+  it("reports status='timed_out' on timeout and appends zero bytes after the timeout marker", async () => {
+    const cmd =
+      process.platform === "win32"
+        ? 'Write-Output "before-timeout"; Start-Sleep -Seconds 15; Write-Output "after-timeout"'
+        : 'echo "before-timeout"; sleep 15; echo "after-timeout"';
+
+    const res = await manager.runJob(tmpRoot, {
+      command: cmd,
+      wait_seconds: 8,
+      timeout_seconds: 2,
+      request_id: "job-timeout-status-1"
+    });
+    expect(res.status).toBe("timed_out");
+    expect(res.timed_out).toBe(true);
+    expect(res.output ?? "").toContain("[job timed out after 2s]");
+    const markerIdx = (res.output ?? "").indexOf("[job timed out after 2s]");
+    const trailing = (res.output ?? "").slice(markerIdx + "[job timed out after 2s]".length).trim();
+    expect(trailing).toBe("");
+
+    const logs = await manager.readLogs({ job_id: res.job_id, offset: 0, limit_kb: 4 });
+    expect(logs.status).toBe("timed_out");
+    expect(logs.eof).toBe(true);
+    expect(logs.chunk).not.toContain("after-timeout");
+  }, 15_000);
+
+  it("injects PYTHONUNBUFFERED=1 and NO_COLOR=1 into child env for live unbuffered streaming", async () => {
+    const cmd = `node -e "console.log(process.env.PYTHONUNBUFFERED + ':' + process.env.NO_COLOR + ':' + process.env.FORCE_COLOR)"`;
+    const res = await manager.runJob(tmpRoot, {
+      command: cmd,
+      wait_seconds: 8,
+      request_id: "job-env-unbuffered-1"
+    });
+    expect(res.status).toBe("completed");
+    expect(res.output ?? "").toContain("1:1:0");
+  }, 15_000);
+
+  it("strips ANSI escape codes by default in job_run and job_logs while preserving exact raw byte offsets", async () => {
+    const cmd = `node -e "process.stdout.write('\\x1b[32mPASS\\x1b[39m\\n')"`;
+    const res = await manager.runJob(tmpRoot, {
+      command: cmd,
+      wait_seconds: 8,
+      request_id: "job-ansi-strip-1"
+    });
+    expect(res.status).toBe("completed");
+    expect(res.output).toContain("PASS");
+    expect(res.output).not.toContain("\u001b[");
+
+    const stripped = await manager.readLogs({ job_id: res.job_id, offset: 0, limit_kb: 4 });
+    expect(stripped.chunk).toContain("PASS");
+    expect(stripped.chunk).not.toContain("\u001b[");
+
+    const raw = await manager.readLogs({ job_id: res.job_id, offset: 0, limit_kb: 4, strip_ansi: false });
+    expect(raw.chunk).toContain("\u001b[32mPASS\u001b[39m");
+    // Raw byte offset tracking stays identical regardless of strip_ansi
+    expect(stripped.next_offset).toBe(raw.next_offset);
+    expect(stripped.total_bytes).toBe(raw.total_bytes);
+  }, 15_000);
+
+  it("supports ordered commands[] array with fail-fast stop_on_error (default true) preserving exact non-zero exit_code", async () => {
+    const resFail = await manager.runJob(tmpRoot, {
+      commands: [
+        `node -e "console.log('step-1')"`,
+        `node -e "console.log('step-2-fail'); process.exit(7)"`,
+        `node -e "console.log('step-3-should-not-run')"`
+      ],
+      wait_seconds: 8,
+      request_id: "job-commands-failfast-1"
+    });
+    expect(resFail.status).toBe("failed");
+    expect(resFail.exit_code).toBe(7);
+    expect(resFail.output ?? "").toContain("step-1");
+    expect(resFail.output ?? "").toContain("step-2-fail");
+    expect(resFail.output ?? "").not.toContain("step-3-should-not-run");
+
+    const resContinue = await manager.runJob(tmpRoot, {
+      commands: [
+        `node -e "console.log('c-step-1'); process.exit(3)"`,
+        `node -e "console.log('c-step-2-ran')"`
+      ],
+      stop_on_error: false,
+      wait_seconds: 8,
+      request_id: "job-commands-continue-1"
+    });
+    expect(resContinue.status).toBe("completed");
+    expect(resContinue.exit_code).toBe(0);
+    expect(resContinue.output ?? "").toContain("c-step-1");
+    expect(resContinue.output ?? "").toContain("c-step-2-ran");
+  }, 15_000);
+
+  it("long-polls job_logs with wait_seconds and wakes immediately when delayed output arrives", async () => {
+    const cmd = `node -e "setTimeout(() => console.log('delayed-hello'), 600)"`;
+    const started = await manager.runJob(tmpRoot, {
+      command: cmd,
+      wait_seconds: 0,
+      timeout_seconds: 30,
+      request_id: "job-longpoll-1"
+    });
+    expect(started.status).toBe("running");
+
+    const t0 = Date.now();
+    const polled = await manager.readLogs({
+      job_id: started.job_id,
+      offset: 0,
+      limit_kb: 4,
+      wait_seconds: 10
+    });
+    const elapsedMs = Date.now() - t0;
+    expect(polled.chunk).toContain("delayed-hello");
+    // Must wake promptly on data rather than waiting the full 10s
+    expect(elapsedMs).toBeLessThan(5000);
+  }, 15_000);
+
+  it("lists running and finished jobs newest-first via job_list with status filtering and limit", async () => {
+    const done = await manager.runJob(tmpRoot, {
+      command: `node -e "console.log('quick-done')"`,
+      wait_seconds: 8,
+      request_id: "job-list-done-1"
+    });
+    expect(done.status).toBe("completed");
+
+    const sleepCmd = process.platform === "win32" ? "Start-Sleep -Seconds 20" : "sleep 20";
+    const running = await manager.runJob(tmpRoot, {
+      command: sleepCmd,
+      wait_seconds: 0,
+      timeout_seconds: 30,
+      request_id: "job-list-run-1"
+    });
+    expect(running.status).toBe("running");
+
+    const all = manager.listJobs();
+    expect(all.total_count).toBe(2);
+    expect(all.running_count).toBe(1);
+    expect(all.jobs[0]!.job_id).toBe(running.job_id);
+    expect(all.jobs[1]!.job_id).toBe(done.job_id);
+
+    const onlyRunning = manager.listJobs({ status: "running" });
+    expect(onlyRunning.jobs).toHaveLength(1);
+    expect(onlyRunning.jobs[0]!.job_id).toBe(running.job_id);
+
+    const onlyFinished = manager.listJobs({ status: "finished", limit: 1 });
+    expect(onlyFinished.jobs).toHaveLength(1);
+    expect(onlyFinished.jobs[0]!.job_id).toBe(done.job_id);
+
+    await manager.stopJob(running.job_id);
   }, 15_000);
 });
 

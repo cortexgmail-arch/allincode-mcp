@@ -18,6 +18,7 @@ import { detectHostCapabilities, isDockerDaemonAvailable } from "../runtime/env-
 import { resolveJailedPath, toWorkspaceRelativePosix } from "../security/workspace.js";
 import type { IdempotencyEntry } from "./fs-tools.js";
 import type { GitPushIdempotencyEntry } from "./git-push.js";
+import { detectWindowsShell } from "./jobs.js";
 
 export interface ActiveSessionState {
   project_dir: string;
@@ -71,14 +72,19 @@ export function loadLocalToolPolicies(envJson?: string): LocalToolPolicy[] {
 
 export async function getNodeStatus(ctx: NodeCoreContext) {
   const capabilities = await detectHostCapabilities(ctx.workspaceRoot);
+  const winShell = process.platform === "win32" ? detectWindowsShell() : null;
   return {
     hostname: os.hostname(),
     platform: process.platform,
     arch: process.arch,
     node_version: process.version,
     shell:
-      process.platform === "win32"
-        ? { name: "powershell", variant: "windows-powershell-5.1", command_separator: ";" }
+      winShell
+        ? {
+            name: winShell.file === "pwsh.exe" ? "pwsh" : "powershell",
+            variant: winShell.variant,
+            command_separator: winShell.commandSeparator
+          }
         : { name: "bash", variant: "posix-bash", command_separator: "&&" },
     workspace_root: ctx.workspaceRoot,
     runtimes: capabilities.runtimes,

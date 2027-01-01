@@ -393,7 +393,8 @@ export const READ_ONLY_EXACT_NAMES = new Set<string>([
   "fs_read",
   "search_code",
   "verify_project",
-  "job_logs"
+  "job_logs",
+  "job_list"
 ]);
 
 function matchesToolPattern(toolName: string, pattern: string): boolean {

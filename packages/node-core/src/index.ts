@@ -23,7 +23,10 @@ export { getNodeStatus, runSessionInit, loadLocalToolPolicies } from "./tools/se
 export {
   JobManager,
   MAX_JOB_LOG_BYTES,
+  MAX_JOB_TIMEOUT_SECONDS,
   buildJobArgsHashInput,
+  composeJobCommand,
+  detectWindowsShell,
   normalizeJobOutputChunk,
   safeUtf8SliceLength
 } from "./tools/jobs.js";
