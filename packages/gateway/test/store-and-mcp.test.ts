@@ -211,8 +211,10 @@ describe("MCP Streamable HTTP gateway, scratchpad, idempotency & kill switch", (
       };
       expect(listBody.result.tools.map((t) => t.name)).toEqual([
         "scratch_write",
+        "scratch_append",
         "scratch_read",
         "scratch_list",
+        "scratch_search",
         "scratch_delete",
         "gateway_status",
         "queue_status",
@@ -369,7 +371,7 @@ describe("MCP Streamable HTTP gateway, scratchpad, idempotency & kill switch", (
       const statusRes = await callTool(24, "gateway_status", {});
       expect(statusRes.error).toBeUndefined();
       expect(statusRes.result!.structuredContent.kill_switch).toBe(true);
-      expect(statusRes.result!.structuredContent.tool_count).toBe(7);
+      expect(statusRes.result!.structuredContent.tool_count).toBe(9);
       const summary = statusRes.result!.structuredContent.local_tool_policies_summary as {
         total: number;
         enabled: number;
@@ -394,6 +396,213 @@ describe("MCP Streamable HTTP gateway, scratchpad, idempotency & kill switch", (
       expect(logs.some((l) => l.status === ERROR_CODES.IDEMPOTENCY_CONFLICT)).toBe(true);
       expect(logs.some((l) => l.status === ERROR_CODES.KILL_SWITCH_ACTIVE)).toBe(true);
       expect(logs.some((l) => l.status === "ok_idempotent_replay")).toBe(true);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("supports scratch_append, expected_sha256 concurrency, scratch_search, anti-rot staleness, and prefix/stale bulk delete", async () => {
+    const harness = createTestGatewayHarness();
+    let fakeNow = 1_700_000_000_000;
+    const store = harness.doInstance.getStore();
+    Object.defineProperty(store, "nowFn", { value: () => fakeNow });
+
+    const callTool = async (id: number, name: string, args: Record<string, unknown>) => {
+      const resp = await worker.fetch(
+        mcpPost(
+          "/mcp",
+          { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } },
+          { token: harness.env.MCP_CLIENT_TOKEN }
+        ),
+        harness.env
+      );
+      expect(resp.status).toBe(200);
+      return (await resp.json()) as {
+        result?: {
+          isError?: boolean;
+          structuredContent: Record<string, unknown>;
+        };
+        error?: { code: number; message: string; data?: { code?: string } };
+      };
+    };
+
+    try {
+      // 1. scratch_write + expected_sha256 optimistic concurrency
+      const w1 = await callTool(100, "scratch_write", {
+        key: "proj/handoff.md",
+        content: "# Handoff v1\nStatus: Phase 1 done"
+      });
+      expect(w1.error).toBeUndefined();
+      const sha1 = w1.result!.structuredContent.content_sha256 as string;
+
+      const badShaWrite = await callTool(101, "scratch_write", {
+        key: "proj/handoff.md",
+        content: "# Handoff v2",
+        expected_sha256: "0".repeat(64)
+      });
+      expect(badShaWrite.error?.data?.code).toBe(ERROR_CODES.SHA256_MISMATCH);
+
+      const goodShaWrite = await callTool(102, "scratch_write", {
+        key: "proj/handoff.md",
+        content: "# Handoff v2\nStatus: Phase 2 done",
+        expected_sha256: sha1
+      });
+      expect(goodShaWrite.error).toBeUndefined();
+      const sha2 = goodShaWrite.result!.structuredContent.content_sha256 as string;
+      expect(sha2).not.toBe(sha1);
+
+      // 2. scratch_append (creates missing, appends with separator, preserves TTL, checks expected_sha256, idempotency)
+      const appCreate = await callTool(103, "scratch_append", {
+        key: "proj/log.md",
+        content: "Step 1: init",
+        ttl_hours: 48,
+        request_id: "req-app-1"
+      });
+      expect(appCreate.error).toBeUndefined();
+      expect(appCreate.result!.structuredContent.created).toBe(true);
+      const logExpiresAt = appCreate.result!.structuredContent.expires_at as number;
+      const logSha1 = appCreate.result!.structuredContent.content_sha256 as string;
+
+      // Idempotent replay does not double-append
+      const appReplay = await callTool(104, "scratch_append", {
+        key: "proj/log.md",
+        content: "Step 1: init",
+        ttl_hours: 48,
+        request_id: "req-app-1"
+      });
+      expect(appReplay.error).toBeUndefined();
+      expect(appReplay.result!.structuredContent.content_sha256).toBe(logSha1);
+
+      const appSecond = await callTool(105, "scratch_append", {
+        key: "proj/log.md",
+        content: "Step 2: verify PASS",
+        expected_sha256: logSha1
+      });
+      expect(appSecond.error).toBeUndefined();
+      expect(appSecond.result!.structuredContent.created).toBe(false);
+      // Preserves existing expires_at when ttl_hours is omitted
+      expect(appSecond.result!.structuredContent.expires_at).toBe(logExpiresAt);
+
+      const readLog = await callTool(106, "scratch_read", { key: "proj/log.md" });
+      expect(readLog.result!.structuredContent.content).toBe("Step 1: init\nStep 2: verify PASS");
+
+      const appBadSha = await callTool(107, "scratch_append", {
+        key: "proj/log.md",
+        content: "Step 3",
+        expected_sha256: logSha1
+      });
+      expect(appBadSha.error?.data?.code).toBe(ERROR_CODES.SHA256_MISMATCH);
+
+      // 3. Anti-rot freshness & staleness: advance clock 8 days (192h > 168h default), then write a fresh entry
+      fakeNow += 192 * 3_600_000;
+      await callTool(108, "scratch_write", {
+        key: "proj/fresh-plan.md",
+        content: "Current sprint: Phase 3 PASS\nOwner: Alice"
+      });
+      await callTool(109, "scratch_write", {
+        key: "other/note.md",
+        content: "Unrelated project PASS"
+      });
+
+      // scratch_list sorts newest-first and reports stale_count & is_stale
+      const listAll = await callTool(110, "scratch_list", { prefix: "proj/" });
+      expect(listAll.error).toBeUndefined();
+      expect(listAll.result!.structuredContent.count).toBe(2); // proj/log.md expired after 48h!
+      expect(listAll.result!.structuredContent.stale_count).toBe(1);
+      const entries = listAll.result!.structuredContent.entries as Array<{
+        key: string;
+        is_stale: boolean;
+        age_hours: number;
+      }>;
+      expect(entries[0]!.key).toBe("proj/fresh-plan.md");
+      expect(entries[0]!.is_stale).toBe(false);
+      expect(entries[1]!.key).toBe("proj/handoff.md");
+      expect(entries[1]!.is_stale).toBe(true);
+      expect(entries[1]!.age_hours).toBe(192);
+
+      // include_stale: false hides stale entries
+      const listFreshOnly = await callTool(111, "scratch_list", {
+        prefix: "proj/",
+        include_stale: false
+      });
+      expect(listFreshOnly.result!.structuredContent.count).toBe(1);
+      expect(listFreshOnly.result!.structuredContent.stale_count).toBe(1);
+
+      // 4. scratch_search (case-insensitive, prefix, include_stale: false, max_results)
+      const searchRes = await callTool(112, "scratch_search", {
+        query: "phase",
+        prefix: "proj/"
+      });
+      expect(searchRes.error).toBeUndefined();
+      expect(searchRes.result!.structuredContent.count).toBe(2);
+      const matches = searchRes.result!.structuredContent.matches as Array<{
+        key: string;
+        line: number;
+        text: string;
+        is_stale: boolean;
+      }>;
+      expect(matches[0]!.key).toBe("proj/fresh-plan.md");
+      expect(matches[0]!.line).toBe(1);
+      expect(matches[0]!.is_stale).toBe(false);
+      expect(matches[1]!.key).toBe("proj/handoff.md");
+      expect(matches[1]!.line).toBe(2);
+      expect(matches[1]!.is_stale).toBe(true);
+
+      const searchFreshOnly = await callTool(113, "scratch_search", {
+        query: "phase",
+        prefix: "proj/",
+        include_stale: false
+      });
+      expect(searchFreshOnly.result!.structuredContent.count).toBe(1);
+
+      const searchCapped = await callTool(114, "scratch_search", {
+        query: "PASS",
+        case_sensitive: true,
+        max_results: 1
+      });
+      expect(searchCapped.result!.structuredContent.count).toBe(1);
+      expect(searchCapped.result!.structuredContent.truncated).toBe(true);
+
+      // 5. scratch_delete with prefix + only_stale: true (prunes only stale entries, keeps fresh)
+      const badDeleteBoth = await callTool(115, "scratch_delete", {
+        key: "proj/handoff.md",
+        prefix: "proj/"
+      });
+      expect(badDeleteBoth.error?.data?.code).toBe(ERROR_CODES.INVALID_PARAMS);
+
+      const pruneStale = await callTool(116, "scratch_delete", {
+        prefix: "proj/",
+        only_stale: true,
+        request_id: "req-prune-1"
+      });
+      expect(pruneStale.error).toBeUndefined();
+      expect(pruneStale.result!.structuredContent.deleted).toBe(true);
+      expect(pruneStale.result!.structuredContent.deleted_count).toBe(1);
+      expect(pruneStale.result!.structuredContent.deleted_keys).toEqual(["proj/handoff.md"]);
+
+      // proj/fresh-plan.md still intact, other/note.md still intact
+      const afterPrune = await callTool(117, "scratch_list", { prefix: "proj/" });
+      expect(afterPrune.result!.structuredContent.count).toBe(1);
+
+      // Full prefix delete removes remaining proj/ entries without touching other/
+      const delPrefix = await callTool(118, "scratch_delete", { prefix: "proj/" });
+      expect(delPrefix.result!.structuredContent.deleted_count).toBe(1);
+      expect(delPrefix.result!.structuredContent.deleted_keys).toEqual(["proj/fresh-plan.md"]);
+
+      const otherStillThere = await callTool(119, "scratch_read", { key: "other/note.md" });
+      expect(otherStillThere.result!.structuredContent.found).toBe(true);
+
+      // 6. Kill switch blocks scratch_append but allows scratch_search
+      store.setKillSwitch(true);
+      const blockedAppend = await callTool(120, "scratch_append", {
+        key: "other/note.md",
+        content: "blocked"
+      });
+      expect(blockedAppend.error?.data?.code).toBe(ERROR_CODES.KILL_SWITCH_ACTIVE);
+
+      const allowedSearch = await callTool(121, "scratch_search", { query: "Unrelated" });
+      expect(allowedSearch.error).toBeUndefined();
+      expect(allowedSearch.result!.structuredContent.count).toBe(1);
     } finally {
       harness.close();
     }

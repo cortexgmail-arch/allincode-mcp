@@ -558,10 +558,15 @@ export class GatewayStore {
     content_sha256: string;
     size_bytes: number;
     ttl_hours?: number;
+    expires_at_ms?: number | null;
   }): ScratchpadEntrySummary {
     const now = this.now();
     const expiresAt =
-      entry.ttl_hours !== undefined ? Math.round(now + entry.ttl_hours * 3_600_000) : null;
+      entry.ttl_hours !== undefined
+        ? Math.round(now + entry.ttl_hours * 3_600_000)
+        : entry.expires_at_ms !== undefined
+          ? entry.expires_at_ms
+          : null;
 
     const existing = this.sql
       .exec<{ created_at: number; expires_at: number | null }>(
@@ -641,7 +646,7 @@ export class GatewayStore {
               `SELECT key, content_sha256, size_bytes, created_at, updated_at, expires_at
                FROM scratchpad
                WHERE substr(key, 1, ?) = ?
-               ORDER BY key ASC`,
+               ORDER BY updated_at DESC, key ASC`,
               prefix.length,
               prefix
             )
@@ -650,12 +655,47 @@ export class GatewayStore {
             .exec<ScratchpadSummaryRow>(
               `SELECT key, content_sha256, size_bytes, created_at, updated_at, expires_at
                FROM scratchpad
-               ORDER BY key ASC`
+               ORDER BY updated_at DESC, key ASC`
             )
             .toArray();
 
     return rows.map((row) => ({
       key: row.key,
+      content_sha256: row.content_sha256,
+      size_bytes: row.size_bytes,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+      expires_at: row.expires_at
+    }));
+  }
+
+  public listScratchpadEntriesWithContent(prefix?: string): ScratchpadEntry[] {
+    const now = this.now();
+    this.sql.exec(`DELETE FROM scratchpad WHERE expires_at IS NOT NULL AND expires_at <= ?`, now);
+
+    const rows =
+      prefix && prefix.length > 0
+        ? this.sql
+            .exec<ScratchpadRow>(
+              `SELECT key, content, content_sha256, size_bytes, created_at, updated_at, expires_at
+               FROM scratchpad
+               WHERE substr(key, 1, ?) = ?
+               ORDER BY updated_at DESC, key ASC`,
+              prefix.length,
+              prefix
+            )
+            .toArray()
+        : this.sql
+            .exec<ScratchpadRow>(
+              `SELECT key, content, content_sha256, size_bytes, created_at, updated_at, expires_at
+               FROM scratchpad
+               ORDER BY updated_at DESC, key ASC`
+            )
+            .toArray();
+
+    return rows.map((row) => ({
+      key: row.key,
+      content: row.content,
       content_sha256: row.content_sha256,
       size_bytes: row.size_bytes,
       created_at: row.created_at,
@@ -680,6 +720,58 @@ export class GatewayStore {
       return false;
     }
     return true;
+  }
+
+  public deleteScratchpadByPrefix(
+    prefix: string,
+    options?: { onlyStaleBeforeMs?: number }
+  ): string[] {
+    const now = this.now();
+    this.sql.exec(`DELETE FROM scratchpad WHERE expires_at IS NOT NULL AND expires_at <= ?`, now);
+
+    const cutoff = options?.onlyStaleBeforeMs;
+    const rows =
+      cutoff !== undefined
+        ? this.sql
+            .exec<{ key: string }>(
+              `SELECT key FROM scratchpad
+               WHERE substr(key, 1, ?) = ? AND updated_at <= ?
+               ORDER BY key ASC`,
+              prefix.length,
+              prefix,
+              cutoff
+            )
+            .toArray()
+        : this.sql
+            .exec<{ key: string }>(
+              `SELECT key FROM scratchpad
+               WHERE substr(key, 1, ?) = ?
+               ORDER BY key ASC`,
+              prefix.length,
+              prefix
+            )
+            .toArray();
+
+    if (rows.length === 0) {
+      return [];
+    }
+
+    if (cutoff !== undefined) {
+      this.sql.exec(
+        `DELETE FROM scratchpad WHERE substr(key, 1, ?) = ? AND updated_at <= ?`,
+        prefix.length,
+        prefix,
+        cutoff
+      );
+    } else {
+      this.sql.exec(
+        `DELETE FROM scratchpad WHERE substr(key, 1, ?) = ?`,
+        prefix.length,
+        prefix
+      );
+    }
+
+    return rows.map((r) => r.key);
   }
 
   public countScratchpadEntries(): number {

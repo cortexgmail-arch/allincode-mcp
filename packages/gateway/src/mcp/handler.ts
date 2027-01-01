@@ -404,8 +404,8 @@ export async function handleMcpRequest(
         },
         instructions: [
           "AllInCode MCP Gateway coordinates four complementary tool layers:",
-          `1. Cloud Scratchpad (scratch_write/read/list/delete): ${SCRATCHPAD_GUIDANCE}`,
-          "2. Local Node (preferred for general file I/O, search, and commands: fs_tree, fs_read, fs_edit_safe, search_code, job_run/logs/stop, verify_project): uses 1-based line numbers and POSIX '/' paths. On Windows, job_run executes in Windows PowerShell 5.1 (chain commands with ';', not '&&'); on POSIX it uses bash. session_init automatically falls back from docker to native when Docker is unavailable. Note: git_push is disabled and ai_locked by default until explicitly enabled by the user in /admin -> Local Tools.",
+          `1. Cloud Scratchpad (scratch_write/append/read/list/search/delete): ${SCRATCHPAD_GUIDANCE}`,
+          "2. Local Node (preferred for general file I/O, search, and commands: fs_tree, fs_read, fs_edit_safe, search_code, job_run/logs/stop/list, verify_project): uses 1-based line numbers and POSIX '/' paths. On Windows, job_run auto-prefers pwsh (PowerShell 7) when available and falls back to Windows PowerShell 5.1; for multi-step commands prefer the ordered `commands` array (with fail-fast `stop_on_error`, default true) instead of shell chaining; on POSIX it uses bash. job_logs strips ANSI codes by default and supports `wait_seconds` long-polling. session_init automatically falls back from docker to native when Docker is unavailable. Note: git_push is disabled and ai_locked by default until explicitly enabled by the user in /admin -> Local Tools.",
           "3. Local CBM (Code Graph, cbm_*): whole-repository structural indexing, call/trace graphs, impact analysis, and architecture queries. If cbm_list_projects returns 0 projects, call cbm_index_repository first.",
           "4. Local Serena (LSP, serena_*): semantic symbol lookup, references, diagnostics, and symbol-level refactoring. Note: Serena uses 0-based line indices (and native OS path separators on Windows)."
         ].join(" ")
