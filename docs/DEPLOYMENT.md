@@ -39,7 +39,7 @@ npx wrangler secret put ADMIN_SECRET_PATH
 npx wrangler secret put ADMIN_PASSWORD
 # Optional: set CF_ACCESS_ENABLED="true" if protecting /<ADMIN_SECRET_PATH>/admin with Cloudflare Access
 
-# Deploy Worker + Durable Object SQLite migrations (v1 + v2)
+# Deploy Worker + Durable Object SQLite migrations (v1–v3)
 npx wrangler deploy
 ```
 

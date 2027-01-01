@@ -1,6 +1,6 @@
 # AllInCode-MCP — Modular Cloud MCP Gateway & Local Coding Node
 
-[![Release: v1.1.0](https://img.shields.io/badge/Release-v1.1.0-brightgreen.svg)](https://github.com/cortexgmail-arch/allincode-mcp/releases/tag/v1.1.0)
+[![Release: v1.1.2](https://img.shields.io/badge/Release-v1.1.2-brightgreen.svg)](https://github.com/cortexgmail-arch/allincode-mcp/releases/tag/v1.1.2)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cortexgmail-arch/allincode-mcp)
 
@@ -24,13 +24,25 @@ AllInCode-MCP pairs a **Cloudflare Workers + Durable Objects (SQLite)** Hub-and-
 
 ---
 
-## What's New in v1.1.0
+## What's New in v1.1.2
+
+- **Next-Gen Cloud Scratchpad & Anti-Rot Safeguards (Gateway):**
+  - Added **`scratch_append`** for incremental logs/checklists without rewriting entire documents (supports custom `separator`, preserves existing TTL, enforces 256 KB UTF-8 cap, `expected_sha256`, `request_id`, and `kill_switch`).
+  - Added **`scratch_search`** for fast text search across active scratchpad entries (`prefix`, `case_sensitive`, `max_results`, `include_stale`) returning 1-based line numbers and compact snippets.
+  - Added **`expected_sha256`** optimistic concurrency control to `scratch_write` and `scratch_append` (throws `SHA256_MISMATCH` on concurrent edits).
+  - Upgraded **`scratch_list`** with newest-first sorting (`updated_at DESC`), `age_hours`, `is_stale` (default `168h` / 7 days), `stale_count`, and `include_stale: false` filtering to prevent multi-month/multi-agent clutter.
+  - Extended **`scratch_delete`** to support bulk cleanup by `prefix` and safe stale-only pruning (`only_stale: true`), plus refreshed MCP `instructions` for handoff briefs (`<project>/handoff.md`) and compaction-resistant decisions (`<project>/decisions.md`).
+- **Hardened `job_run` / `job_logs` & New `job_list` Tool (Local Node):**
+  - Ordered **`commands[]`** array with fail-fast `stop_on_error` (default `true`) preserving exact non-zero exit codes, eliminating fragile Windows shell chaining.
+  - Auto-prefers **`pwsh` (PowerShell 7)** on Windows when installed (falling back to Windows PowerShell 5.1) and injects `PYTHONUNBUFFERED=1` + `NO_COLOR=1` for instant unbuffered streaming.
+  - Default **ANSI escape stripping** (`strip_ansi: true`) in `job_run` and `job_logs` while keeping exact raw byte offsets, plus **`wait_seconds`** long-polling on `job_logs` (0–15 s) to eliminate busy-polling.
+  - Fixed late stdout/stderr chunk race after timeout markers and added **`job_list`** (`status`, `limit`) so agents can inspect active or recent background jobs.
+
+### Highlights from v1.1.0
 
 - **Eliminated WSL2 Host Shell Expansion (`P0`):** Switched Docker-over-WSL2 execution to `wsl.exe --exec` so shell expressions (`$?`, `$(...)`, `$VAR`) never evaluate on the WSL2 host before reaching the container.
 - **Gateway-Level Secret Boundary Across All Connectors (`P0`):** `*.local.json` protection is now enforced centrally at the Cloudflare Gateway across `node-core`, `Serena`, and `CBM`, alongside `search_code` glob-bypass blocking and `literal: true` fixed-string search.
-- **Remote MCP Text Resource Normalization (`P1`):** Automatically normalizes embedded `{ type: "resource", resource: { text } }` blocks from remote MCP servers (such as GitHub's `gh_get_file_contents`) into standard `{ type: "text" }` blocks so every MCP client receives full file contents.
-- **Cold-Start WSL2 & Windows Resilience (`P1`):** Non-blocking WSL2 Docker warm-up on startup, `15 s` cold probe timeout with `1x` automatic retry in `job_run` and `session_init`, accurate `daemon_stopped` reporting, forced UTF-8 output in PowerShell 5.1, `\u0000` scrubbing for mixed UTF-16LE logs, and automatic bypass of dead `127.0.0.1` loopback proxies.
-- **Zero-Downtime Secret Rotation (`-RotateSecrets`):** Fixed HTTP 500 errors on `poll://` connectors after `MASTER_KEY` rotation and added automatic tool-schema refresh on Durable Object boot.
+- **Remote MCP Text Resource Normalization & Cold-Start Resilience (`P1`):** Normalized embedded `{ type: "resource", resource: { text } }` blocks from remote MCP servers, added non-blocking WSL2 Docker warm-up with `15 s` cold probe + `1x` retry, forced UTF-8 in PowerShell, and fixed HTTP 500 on `poll://` connectors after `MASTER_KEY` rotation.
 
 ---
 
@@ -166,4 +178,4 @@ Self-contained zero-CDN Vanilla HTML/CSS/JS protected by Cloudflare Access or HM
 
 - **Core Monorepo:** [MIT License](LICENSE) — safe for personal, team, and commercial BYO-Account SaaS deployments.
 - **Bundled / Referenced Tools:** `cloudflared` (Apache-2.0), `tbxark/mcp-proxy` (MIT), `codebase-memory-mcp` (MIT), `ripgrep` (MIT/Unlicense), `ast-grep` (MIT).
-- **Optional / External Add-on & Sandbox Image:** `Serena` (`GPL-3.0-or-later`) is **not** bundled in the repository; it is installed separately as an external process by default unless `-SkipSerena` / `--skip-serena` is passed. `docker/Dockerfile.devnode` provides the lightweight **Python sandbox image** for `v1.1.0` (add Rust/Node/CBM toolchains separately if needed inside containers).
+- **Optional / External Add-on & Sandbox Image:** `Serena` (`GPL-3.0-or-later`) is **not** bundled in the repository; it is installed separately as an external process by default unless `-SkipSerena` / `--skip-serena` is passed. `docker/Dockerfile.devnode` provides the lightweight **Python sandbox image** for `v1.1.2` (add Rust/Node/CBM toolchains separately if needed inside containers).
